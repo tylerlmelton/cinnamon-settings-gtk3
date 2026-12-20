@@ -1756,6 +1756,58 @@ def build_privacy_page() -> SettingsPage:
         )
     )
     page.add_group(cleanup)
+
+    # --- Internet Connectivity Check (via NetworkManager / libnm) ---
+    nm_client = None
+    try:
+        gi.require_version("NM", "1.0")
+        from gi.repository import NM  # type: ignore[attr-defined]
+
+        client = NM.Client.new(None)
+        if client is not None and hasattr(client, "connectivity_check_get_available"):
+            if client.connectivity_check_get_available():
+                nm_client = client
+    except Exception:
+        nm_client = None
+
+    if nm_client is not None:
+        conn_group = SettingsGroup("Internet Connectivity")
+        conn_row = SwitchRow(
+            "Check Connectivity",
+            subtitle=(
+                "Check that network connections can reach the Internet. "
+                "This makes it possible to detect captive portals, but also generates periodic network traffic."
+            ),
+        )
+        conn_updating = {"flag": False}
+        conn_row.switch.set_active(bool(nm_client.connectivity_check_get_enabled()))
+
+        def _on_conn_toggled(sw: Gtk.Switch, _p) -> None:
+            if conn_updating["flag"]:
+                return
+            try:
+                nm_client.connectivity_check_set_enabled(sw.get_active())
+            except Exception:
+                pass
+
+        def _on_conn_external(client, _p) -> None:
+            val = bool(client.connectivity_check_get_enabled())
+            if conn_row.switch.get_active() != val:
+                conn_updating["flag"] = True
+                conn_row.switch.set_active(val)
+                conn_updating["flag"] = False
+
+        conn_row.switch.connect("notify::active", _on_conn_toggled)
+        try:
+            nm_client.connect("notify::connectivity-check-enabled", _on_conn_external)
+        except Exception:
+            pass
+
+        # Keep nm_client alive for the lifetime of the page
+        page._nm_client = nm_client  # type: ignore[attr-defined]
+        conn_group.add_row(conn_row)
+        page.add_group(conn_group)
+
     return page
 
 

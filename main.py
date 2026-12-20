@@ -28,7 +28,7 @@ NAV_ITEMS = [
     ("windows", "Windows & Workspaces", "preferences-system-windows-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop"),
     ("spices", "Spices", "application-x-addon-symbolic", build_spices_page, "spices actions applets desklets extensions nemo context menu plugins download install"),
     ("notifications", "Notifications", "preferences-system-notifications-symbolic", build_notifications_page, "alert banner popup fullscreen"),
-    ("privacy", "Privacy", "preferences-system-privacy-symbolic", build_privacy_page, "recent files trash temp cleanup history"),
+    ("privacy", "Privacy", "preferences-system-privacy-symbolic", build_privacy_page, "recent files trash temp cleanup history internet connectivity check portal"),
     ("clock", "Date & Clock", "preferences-system-time-symbolic", build_clock_page, "time 24h seconds date"),
     ("more", "More Settings", "view-more-symbolic", build_more_page, "display sound network bluetooth power panel"),
 ]
