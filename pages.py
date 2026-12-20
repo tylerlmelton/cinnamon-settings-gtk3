@@ -5,6 +5,7 @@ from __future__ import annotations
 import colorsys
 import json
 import math
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -16,12 +17,14 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
+from spices import build_themes_add_remove_section
 from widgets import (
     ActionRow,
     ComboRow,
     FontRow,
+    NavigationRow,
     ScaleRow,
     SettingsGroup,
     SettingsPage,
@@ -111,6 +114,100 @@ PREFERRED_ACCENT_NAMES = {
     "blue", "navy", "aqua", "teal", "green", "sand",
     "brown", "grey", "orange", "red", "pink", "purple",
 }
+
+
+GTK3_SETTINGS_INI = Path(GLib.get_user_config_dir()) / "gtk-3.0/settings.ini"
+GTK3_USER_CSS = Path(GLib.get_user_config_dir()) / "gtk-3.0/gtk.css"
+SCROLLBAR_CSS_MARKER = "/***** scrollbar slider - cinnamon-settings-generated - do not edit *****/"
+
+
+def _get_gtk_ini_bool(key: str, default: bool = True) -> bool:
+    if GTK3_SETTINGS_INI.is_file():
+        kf = GLib.KeyFile()
+        try:
+            kf.load_from_file(str(GTK3_SETTINGS_INI), GLib.KeyFileFlags.NONE)
+            return kf.get_boolean("Settings", key)
+        except GLib.Error:
+            pass
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is not None:
+        try:
+            return bool(gtk_settings.get_property(key))
+        except Exception:
+            pass
+    return default
+
+
+def _set_gtk_ini_bool(key: str, value: bool) -> None:
+    GTK3_SETTINGS_INI.parent.mkdir(parents=True, exist_ok=True)
+    kf = GLib.KeyFile()
+    if GTK3_SETTINGS_INI.is_file():
+        try:
+            kf.load_from_file(str(GTK3_SETTINGS_INI), GLib.KeyFileFlags.KEEP_COMMENTS)
+        except GLib.Error:
+            pass
+    kf.set_boolean("Settings", key, value)
+    try:
+        kf.save_to_file(str(GTK3_SETTINGS_INI))
+    except GLib.Error:
+        pass
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is not None:
+        try:
+            gtk_settings.set_property(key, value)
+        except Exception:
+            pass
+
+
+def _read_scrollbar_width_override() -> tuple[bool, int]:
+    """Return (is_overridden, width_px) from ~/.config/gtk-3.0/gtk.css."""
+    if not GTK3_USER_CSS.is_file():
+        return False, 10
+    try:
+        text = GTK3_USER_CSS.read_text(encoding="utf-8")
+    except OSError:
+        return False, 10
+    pattern = re.escape(SCROLLBAR_CSS_MARKER) + r"(.*?)" + re.escape(SCROLLBAR_CSS_MARKER)
+    m = re.search(pattern, text, flags=re.DOTALL)
+    if not m:
+        return False, 10
+    block = m.group(1)
+    wm = re.search(r"min-width\s*:\s*(\d+)px", block)
+    width = int(wm.group(1)) if wm else 10
+    return True, max(2, min(40, width))
+
+
+def _write_scrollbar_width_override(enabled: bool, width_px: int = 10) -> None:
+    """Write or remove Cinnamon's scrollbar slider width block in ~/.config/gtk-3.0/gtk.css."""
+    GTK3_USER_CSS.parent.mkdir(parents=True, exist_ok=True)
+    existing = ""
+    if GTK3_USER_CSS.is_file():
+        try:
+            existing = GTK3_USER_CSS.read_text(encoding="utf-8")
+        except OSError:
+            existing = ""
+
+    pattern = r"\n?" + re.escape(SCROLLBAR_CSS_MARKER) + r".*?" + re.escape(SCROLLBAR_CSS_MARKER) + r"\n?"
+    cleaned = re.sub(pattern, "\n", existing, flags=re.DOTALL).strip()
+
+    if enabled:
+        w = max(2, min(40, int(width_px)))
+        block = (
+            f"{SCROLLBAR_CSS_MARKER}\n"
+            f"scrollbar slider {{\n"
+            f"    min-width: {w}px;\n"
+            f"    min-height: {w}px;\n"
+            f"}}\n"
+            f"{SCROLLBAR_CSS_MARKER}"
+        )
+        new_text = f"{cleaned}\n\n{block}\n" if cleaned else f"{block}\n"
+    else:
+        new_text = f"{cleaned}\n" if cleaned else ""
+
+    try:
+        GTK3_USER_CSS.write_text(new_text, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _load_prefs() -> dict:
@@ -445,7 +542,11 @@ def _find_current_style(
     return first_fam, first_mode, first_var
 
 
-def build_appearance_page() -> SettingsPage:
+def build_appearance_page() -> Gtk.Widget:
+    appearance_stack = Gtk.Stack()
+    appearance_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+    appearance_stack.set_transition_duration(180)
+
     page = SettingsPage(
         "Appearance",
         "Choose a theme family, light/mixed/dark style, and accent color, or fine-tune individual themes.",
@@ -454,6 +555,7 @@ def build_appearance_page() -> SettingsPage:
     cinn_theme = safe_settings("org.cinnamon.theme")
     wm_prefs = safe_settings("org.cinnamon.desktop.wm.preferences")
     xapp_portal = safe_settings("org.x.apps.portal")
+    xsettings = safe_settings("org.cinnamon.settings-daemon.plugins.xsettings")
     bg_settings = safe_settings("org.cinnamon.desktop.background")
     slideshow_settings = safe_settings("org.cinnamon.desktop.background.slideshow")
 
@@ -710,31 +812,43 @@ def build_appearance_page() -> SettingsPage:
         simple_group.add_row(auto_accent_row)
         page.add_group(simple_group)
 
-    # --- Advanced Theme Settings (collapsed by default) ---
-    adv_expander = Gtk.Expander(label="Advanced Theme Settings")
-    adv_expander.get_style_context().add_class("advanced-expander")
+    # --- Advanced Theme Settings (dedicated sub-page with Themes + Add/Remove) ---
+    adv_page = SettingsPage(
+        "Advanced Theme Settings",
+        "Fine-tune individual GTK, Cinnamon desktop, icon, and mouse pointer themes, or add and remove desktop themes.",
+        back_label="Appearance",
+        on_back=lambda: appearance_stack.set_visible_child_name("main"),
+    )
 
-    adv_group = SettingsGroup()
+    adv_tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    adv_tabs.set_halign(Gtk.Align.START)
+
+    adv_sub_stack = Gtk.Stack()
+    adv_sub_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    adv_sub_stack.set_transition_duration(140)
+
+    adv_group = SettingsGroup("Theme Components")
+    gtk_combo_row: ComboRow | None = None
+    cinn_combo_row: ComboRow | None = None
+
     if gtk_themes:
-        adv_group.add_row(
-            ComboRow(
-                "Applications",
-                gtk_themes,
-                subtitle="GTK theme used by application windows",
-                settings=iface,
-                key="gtk-theme",
-            )
+        gtk_combo_row = ComboRow(
+            "Applications",
+            gtk_themes,
+            subtitle="GTK theme used by application windows",
+            settings=iface,
+            key="gtk-theme",
         )
+        adv_group.add_row(gtk_combo_row)
     if cinn_themes:
-        adv_group.add_row(
-            ComboRow(
-                "Desktop",
-                cinn_themes,
-                subtitle="Panel, menu, and notification styling",
-                settings=cinn_theme,
-                key="name",
-            )
+        cinn_combo_row = ComboRow(
+            "Desktop",
+            cinn_themes,
+            subtitle="Panel, menu, and notification styling",
+            settings=cinn_theme,
+            key="name",
         )
+        adv_group.add_row(cinn_combo_row)
     if icon_themes:
         adv_group.add_row(
             ComboRow(
@@ -756,8 +870,163 @@ def build_appearance_page() -> SettingsPage:
             )
         )
 
-    adv_expander.add(adv_group)
-    page.add_group(adv_expander)
+    def _refresh_theme_dropdowns() -> None:
+        if gtk_combo_row is not None and iface:
+            cur = iface.get_string("gtk-theme")
+            gtk_combo_row._updating = True
+            gtk_combo_row.combo.remove_all()
+            for val, lbl in _discover_themes("gtk-3.0", theme_dirs):
+                gtk_combo_row.combo.append(val, lbl)
+            gtk_combo_row.combo.set_active_id(cur)
+            gtk_combo_row._updating = False
+        if cinn_combo_row is not None and cinn_theme:
+            cur = cinn_theme.get_string("name")
+            cinn_combo_row._updating = True
+            cinn_combo_row.combo.remove_all()
+            for val, lbl in _discover_themes("cinnamon", theme_dirs):
+                cinn_combo_row.combo.append(val, lbl)
+            cinn_combo_row.combo.set_active_id(cur)
+            cinn_combo_row._updating = False
+
+    add_remove_box = build_themes_add_remove_section(on_themes_changed=_refresh_theme_dropdowns)
+
+    # --- Settings tab inside Advanced Theme Settings (from cs_themes.py) ---
+    adv_options_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    misc_group = SettingsGroup("Miscellaneous Options")
+    misc_group.add_row(
+        ComboRow(
+            "Dark Mode",
+            [
+                ("default", "Let applications decide"),
+                ("prefer-dark", "Prefer dark mode"),
+                ("prefer-light", "Prefer light mode"),
+            ],
+            subtitle="Only affects applications that support dark mode",
+            settings=xapp_portal,
+            key="color-scheme",
+        )
+    )
+    misc_group.add_row(
+        SwitchRow(
+            "Show Icons in Menus",
+            subtitle="Display icons next to items in application menus",
+            settings=xsettings,
+            key="menus-have-icons",
+        )
+    )
+    misc_group.add_row(
+        SwitchRow(
+            "Show Icons on Buttons",
+            subtitle="Display icons inside dialog and toolbar buttons",
+            settings=xsettings,
+            key="buttons-have-icons",
+        )
+    )
+    adv_options_box.pack_start(misc_group, False, False, 0)
+
+    sb_group = SettingsGroup(
+        "Scrollbar Behavior",
+        "Changes may not apply to already-running programs, and may not affect all applications.",
+    )
+
+    warp_row = SwitchRow(
+        "Jump to Position When Clicking in a Trough",
+        subtitle="Clicking in the scrollbar track jumps directly to that position instead of scrolling a page",
+    )
+    warp_row.switch.set_active(_get_gtk_ini_bool("gtk-primary-button-warps-slider", True))
+    warp_row.switch.connect(
+        "notify::active",
+        lambda sw, _p: _set_gtk_ini_bool("gtk-primary-button-warps-slider", sw.get_active()),
+    )
+    sb_group.add_row(warp_row)
+
+    sb_group.add_row(
+        SwitchRow(
+            "Use Overlay Scrollbars",
+            subtitle="Hide scrollbars until you scroll or hover near them",
+            settings=iface,
+            key="gtk-overlay-scrollbars",
+        )
+    )
+
+    sb_overridden, sb_width_init = _read_scrollbar_width_override()
+    sb_override_row = SwitchRow(
+        "Override Theme's Scrollbar Width",
+        subtitle="Set a custom scrollbar slider thickness in ~/.config/gtk-3.0/gtk.css",
+    )
+    sb_override_row.switch.set_active(sb_overridden)
+
+    sb_width_row = ScaleRow(
+        "Scrollbar Width (px)",
+        subtitle="Thickness of scrollbar sliders (2–40 px)",
+        min_val=2,
+        max_val=40,
+        step=1,
+        digits=0,
+    )
+    sb_width_row.scale.set_value(sb_width_init)
+    sb_width_row.set_sensitive(sb_overridden)
+
+    def _on_sb_override_toggled(sw: Gtk.Switch, _p) -> None:
+        active = sw.get_active()
+        sb_width_row.set_sensitive(active)
+        _write_scrollbar_width_override(active, int(round(sb_width_row.scale.get_value())))
+
+    def _on_sb_width_changed(sc: Gtk.Scale) -> None:
+        if sb_override_row.switch.get_active():
+            _write_scrollbar_width_override(True, int(round(sc.get_value())))
+
+    sb_override_row.switch.connect("notify::active", _on_sb_override_toggled)
+    sb_width_row.scale.connect("value-changed", _on_sb_width_changed)
+
+    sb_group.add_row(sb_override_row)
+    sb_group.add_row(sb_width_row)
+    adv_options_box.pack_start(sb_group, False, False, 0)
+
+    adv_sub_stack.add_named(adv_group, "themes")
+    adv_sub_stack.add_named(add_remove_box, "add_remove")
+    adv_sub_stack.add_named(adv_options_box, "settings")
+
+    themes_tab_btn = Gtk.RadioButton.new_with_label(None, "Themes")
+    themes_tab_btn.set_mode(False)
+    themes_tab_btn.get_style_context().add_class("family-pill-btn")
+
+    add_remove_tab_btn = Gtk.RadioButton.new_with_label_from_widget(themes_tab_btn, "Add/Remove")
+    add_remove_tab_btn.set_mode(False)
+    add_remove_tab_btn.get_style_context().add_class("family-pill-btn")
+
+    settings_tab_btn = Gtk.RadioButton.new_with_label_from_widget(themes_tab_btn, "Settings")
+    settings_tab_btn.set_mode(False)
+    settings_tab_btn.get_style_context().add_class("family-pill-btn")
+
+    def _on_adv_tab_toggled(btn: Gtk.RadioButton, target: str) -> None:
+        if not btn.get_active():
+            return
+        adv_sub_stack.set_visible_child_name(target)
+        if target == "add_remove" and hasattr(add_remove_box, "ensure_catalog"):
+            add_remove_box.ensure_catalog()
+
+    themes_tab_btn.connect("toggled", _on_adv_tab_toggled, "themes")
+    add_remove_tab_btn.connect("toggled", _on_adv_tab_toggled, "add_remove")
+    settings_tab_btn.connect("toggled", _on_adv_tab_toggled, "settings")
+
+    adv_tabs.pack_start(themes_tab_btn, False, False, 0)
+    adv_tabs.pack_start(add_remove_tab_btn, False, False, 0)
+    adv_tabs.pack_start(settings_tab_btn, False, False, 0)
+
+    adv_page.add_group(adv_tabs)
+    adv_page.add_group(adv_sub_stack)
+
+    adv_nav_group = SettingsGroup()
+    adv_nav_group.add_row(
+        NavigationRow(
+            "Advanced Theme Settings",
+            on_click=lambda: appearance_stack.set_visible_child_name("advanced"),
+            subtitle="Customize individual themes or add and remove Cinnamon desktop themes",
+        )
+    )
+    page.add_group(adv_nav_group)
 
     # --- Background (GNOME Settings style) ---
     add_pic_btn = Gtk.Button()
@@ -1041,7 +1310,6 @@ def build_appearance_page() -> SettingsPage:
     # --- Font Selection ---
     nemo_desktop = safe_settings("org.nemo.desktop")
     gnome_iface = safe_settings("org.gnome.desktop.interface")
-    xsettings = safe_settings("org.cinnamon.settings-daemon.plugins.xsettings")
 
     fonts_group = SettingsGroup("Fonts")
     fonts_group.add_row(
@@ -1285,7 +1553,9 @@ def build_appearance_page() -> SettingsPage:
         )
     )
     page.add_group(ui_group)
-    return page
+    appearance_stack.add_named(page, "main")
+    appearance_stack.add_named(adv_page, "advanced")
+    return appearance_stack
 
 
 def build_windows_page() -> SettingsPage:
@@ -1548,21 +1818,4 @@ def build_more_page() -> SettingsPage:
             )
         )
     page.add_group(hardware)
-
-    cinnamon = SettingsGroup("Cinnamon Extensions")
-    for title, desc, mod in [
-        ("Applets", "Manage panel applets", "applets"),
-        ("Desklets", "Manage desktop widgets", "desklets"),
-        ("Extensions", "Manage Cinnamon shell extensions", "extensions"),
-        ("Panel", "Configure panel height, auto-hide, and layout", "panel"),
-    ]:
-        cinnamon.add_row(
-            ActionRow(
-                title,
-                "Open",
-                lambda m=mod: _launch_cinnamon_module(m),
-                subtitle=desc,
-            )
-        )
-    page.add_group(cinnamon)
     return page

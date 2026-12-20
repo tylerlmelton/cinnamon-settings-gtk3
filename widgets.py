@@ -29,7 +29,13 @@ def has_key(settings: Gio.Settings | None, key: str) -> bool:
 class SettingsPage(Gtk.ScrolledWindow):
     """A scrollable, centered settings page with header and preference groups."""
 
-    def __init__(self, title: str, subtitle: str = "") -> None:
+    def __init__(
+        self,
+        title: str,
+        subtitle: str = "",
+        back_label: str = "",
+        on_back=None,
+    ) -> None:
         super().__init__()
         self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.set_hexpand(True)
@@ -48,6 +54,23 @@ class SettingsPage(Gtk.ScrolledWindow):
         outer.pack_start(self._container, False, False, 0)
 
         header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        if back_label and on_back is not None:
+            back_btn = Gtk.Button()
+            back_btn.set_halign(Gtk.Align.START)
+            back_btn.set_margin_bottom(6)
+            back_btn.get_style_context().add_class("group-header-btn")
+            bbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            bbox.pack_start(
+                Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            bbox.pack_start(Gtk.Label(label=back_label), False, False, 0)
+            back_btn.add(bbox)
+            back_btn.connect("clicked", lambda _b: on_back())
+            header.pack_start(back_btn, False, False, 0)
+
         title_lbl = Gtk.Label(label=title)
         title_lbl.set_xalign(0)
         title_lbl.get_style_context().add_class("page-title")
@@ -344,3 +367,45 @@ class ActionRow(_BaseRow):
         btn.get_style_context().add_class("pill-button")
         btn.connect("clicked", lambda _b: on_click())
         self.set_suffix(btn)
+
+
+class NavigationRow(Gtk.ListBoxRow):
+    """Full-width clickable button row with a chevron that opens a sub-page."""
+
+    def __init__(self, title: str, on_click, subtitle: str = "") -> None:
+        super().__init__()
+        self.set_activatable(False)
+        self.get_style_context().add_class("nav-row")
+
+        btn = Gtk.Button()
+        btn.get_style_context().add_class("nav-row-btn")
+        btn.connect("clicked", lambda _b: on_click())
+
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        hbox.set_valign(Gtk.Align.CENTER)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_valign(Gtk.Align.CENTER)
+
+        title_lbl = Gtk.Label(label=title)
+        title_lbl.set_xalign(0)
+        title_lbl.set_line_wrap(True)
+        title_lbl.get_style_context().add_class("row-title")
+        text_box.pack_start(title_lbl, False, False, 0)
+
+        if subtitle:
+            sub_lbl = Gtk.Label(label=subtitle)
+            sub_lbl.set_xalign(0)
+            sub_lbl.set_line_wrap(True)
+            sub_lbl.get_style_context().add_class("row-subtitle")
+            text_box.pack_start(sub_lbl, False, False, 0)
+
+        hbox.pack_start(text_box, True, True, 0)
+
+        chevron = Gtk.Image.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU)
+        chevron.set_valign(Gtk.Align.CENTER)
+        chevron.get_style_context().add_class("nav-row-chevron")
+        hbox.pack_end(chevron, False, False, 0)
+
+        btn.add(hbox)
+        self.add(btn)

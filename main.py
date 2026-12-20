@@ -21,14 +21,16 @@ from pages import (
     build_privacy_page,
     build_windows_page,
 )
+from spices import build_spices_page
 
 NAV_ITEMS = [
     ("appearance", "Appearance", "preferences-desktop-theme-symbolic", build_appearance_page, "theme icon font cursor pointer wallpaper background slideshow scale animation effects contrast mint-y mint-l mint-x"),
     ("windows", "Windows & Workspaces", "preferences-system-windows-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop"),
+    ("spices", "Spices", "application-x-addon-symbolic", build_spices_page, "spices actions applets desklets extensions nemo context menu plugins download install"),
     ("notifications", "Notifications", "preferences-system-notifications-symbolic", build_notifications_page, "alert banner popup fullscreen"),
     ("privacy", "Privacy", "preferences-system-privacy-symbolic", build_privacy_page, "recent files trash temp cleanup history"),
     ("clock", "Date & Clock", "preferences-system-time-symbolic", build_clock_page, "time 24h seconds date"),
-    ("more", "More Settings", "view-more-symbolic", build_more_page, "display sound network bluetooth power applets desklets panel"),
+    ("more", "More Settings", "view-more-symbolic", build_more_page, "display sound network bluetooth power panel"),
 ]
 
 
