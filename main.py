@@ -11,13 +11,15 @@ import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, Gio, Gtk
+from gi.repository import Gdk, Gio, GLib, Gtk
 
 from pages import (
+    build_accessibility_page,
     build_appearance_page,
     build_clock_page,
+    build_hardware_page,
     build_more_page,
-    build_notifications_page,
+    build_preferences_page,
     build_privacy_page,
     build_windows_page,
 )
@@ -25,12 +27,14 @@ from spices import build_spices_page
 
 NAV_ITEMS = [
     ("appearance", "Appearance", "preferences-desktop-theme-symbolic", build_appearance_page, "theme icon font cursor pointer wallpaper background slideshow scale animation effects contrast mint-y mint-l mint-x"),
-    ("windows", "Windows & Workspaces", "preferences-system-windows-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop"),
+    ("preferences", "Preferences", "preferences-system-symbolic", build_preferences_page, "preferences desktop icons computer home trash volumes network general compositor fullscreen timer logout shutdown memory limit gestures swipe pinch tap touchpad language locale region input method fcitx ibus unicode notifications alert banner popup panel autohide height preferred default applications browser mail music video photos screensaver lock screen idle delay startup autostart boot"),
+    ("windows", "Windows & Workspaces", "preferences-system-windows-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop hotcorner corner expo scale overview"),
+    ("hardware", "Hardware", "video-display-symbolic", build_hardware_page, "hardware display monitor resolution refresh rotation scaling hidpi fractional night light bluetooth pair wireless headphones color icc profile calibration disks storage drive ssd nvme partition wacom tablet stylus keyboard typing repeat shortcuts layouts numlock"),
     ("spices", "Spices", "application-x-addon-symbolic", build_spices_page, "spices actions applets desklets extensions nemo context menu plugins download install"),
-    ("notifications", "Notifications", "preferences-system-notifications-symbolic", build_notifications_page, "alert banner popup fullscreen"),
+    ("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", build_accessibility_page, "accessibility universal access zoom magnifier screen reader orca keyboard sticky slow bounce keys mouse hover dwell click"),
     ("privacy", "Privacy", "preferences-system-privacy-symbolic", build_privacy_page, "recent files trash temp cleanup history internet connectivity check portal"),
-    ("clock", "Date & Clock", "preferences-system-time-symbolic", build_clock_page, "time 24h seconds date"),
-    ("more", "More Settings", "view-more-symbolic", build_more_page, "display sound network bluetooth power panel"),
+    ("clock", "Date & Time", "preferences-system-time-symbolic", build_clock_page, "date time clock timezone ntp 24h seconds calendar week"),
+    ("more", "More Settings", "view-more-symbolic", build_more_page, "sound network power"),
 ]
 
 
@@ -93,9 +97,23 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
 
         # Populate pages and sidebar rows
         self._rows: list[tuple[Gtk.ListBoxRow, str, str]] = []
+        self._row_by_id: dict[str, Gtk.ListBoxRow] = {}
+        self._page_widgets: dict[str, Gtk.Widget] = {}
+        self._history: list[tuple[str, str | None]] = []
+        self._history_idx: int = -1
+        self._navigating_history: bool = False
+
         for page_id, label, icon_name, builder, keywords in NAV_ITEMS:
             page_widget = builder()
             self._stack.add_named(page_widget, page_id)
+            self._page_widgets[page_id] = page_widget
+
+            if isinstance(page_widget, Gtk.Stack):
+                page_widget.connect(
+                    "notify::visible-child-name",
+                    self._on_subpage_changed,
+                    page_id,
+                )
 
             row = Gtk.ListBoxRow()
             row.page_id = page_id  # type: ignore[attr-defined]
@@ -111,19 +129,105 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
 
             self._listbox.add(row)
             self._rows.append((row, label.lower(), keywords.lower()))
+            self._row_by_id[page_id] = row
+
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.connect("button-press-event", self._on_button_press)
+        self.connect("key-press-event", self._on_key_press)
 
         self.show_all()
 
-        # Select first item
+        # Select first item (Appearance) and start scrolled to the very top
         first_row = self._listbox.get_row_at_index(0)
         if first_row is not None:
             self._listbox.select_row(first_row)
+            first_row.grab_focus()
+
+        def _scroll_initial_to_top() -> bool:
+            widget = self._page_widgets.get("appearance")
+            if isinstance(widget, Gtk.Stack):
+                widget.set_visible_child_name("main")
+                main_page = widget.get_child_by_name("main")
+                if isinstance(main_page, Gtk.ScrolledWindow):
+                    main_page.get_vadjustment().set_value(0)
+            elif isinstance(widget, Gtk.ScrolledWindow):
+                widget.get_vadjustment().set_value(0)
+            return False
+
+        GLib.idle_add(_scroll_initial_to_top)
+
+    def _record_history(self, page_id: str, sub_name: str | None) -> None:
+        if self._navigating_history:
+            return
+        entry = (page_id, sub_name)
+        if 0 <= self._history_idx < len(self._history) and self._history[self._history_idx] == entry:
+            return
+        # Truncate forward history when branching
+        del self._history[self._history_idx + 1 :]
+        self._history.append(entry)
+        self._history_idx = len(self._history) - 1
+
+    def _navigate_to_entry(self, page_id: str, sub_name: str | None) -> None:
+        self._navigating_history = True
+        try:
+            row = self._row_by_id.get(page_id)
+            if row is not None:
+                if not row.get_visible():
+                    self._search.set_text("")
+                self._listbox.select_row(row)
+            self._stack.set_visible_child_name(page_id)
+            widget = self._page_widgets.get(page_id)
+            if sub_name and isinstance(widget, Gtk.Stack):
+                child = widget.get_child_by_name(sub_name)
+                if child is not None and hasattr(child, "ensure_built"):
+                    child.ensure_built()
+                widget.set_visible_child_name(sub_name)
+        finally:
+            self._navigating_history = False
+
+    def _go_back(self) -> bool:
+        if self._history_idx > 0:
+            self._history_idx -= 1
+            page_id, sub_name = self._history[self._history_idx]
+            self._navigate_to_entry(page_id, sub_name)
+            return True
+        return False
+
+    def _go_forward(self) -> bool:
+        if self._history_idx + 1 < len(self._history):
+            self._history_idx += 1
+            page_id, sub_name = self._history[self._history_idx]
+            self._navigate_to_entry(page_id, sub_name)
+            return True
+        return False
+
+    def _on_button_press(self, _win: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        if event.button == 8:  # Mouse Back
+            return self._go_back()
+        if event.button == 9:  # Mouse Forward
+            return self._go_forward()
+        return False
+
+    def _on_key_press(self, _win: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        if event.state & Gdk.ModifierType.MOD1_MASK:
+            if event.keyval == Gdk.KEY_Left:
+                return self._go_back()
+            if event.keyval == Gdk.KEY_Right:
+                return self._go_forward()
+        return False
+
+    def _on_subpage_changed(self, stack: Gtk.Stack, _pspec, page_id: str) -> None:
+        if self._stack.get_visible_child_name() == page_id:
+            self._record_history(page_id, stack.get_visible_child_name())
 
     def _on_row_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is not None:
             page_id = getattr(row, "page_id", None)
             if page_id:
                 self._stack.set_visible_child_name(page_id)
+                widget = self._page_widgets.get(page_id)
+                sub_name = widget.get_visible_child_name() if isinstance(widget, Gtk.Stack) else None
+                self._record_history(page_id, sub_name)
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         query = entry.get_text().strip().lower()

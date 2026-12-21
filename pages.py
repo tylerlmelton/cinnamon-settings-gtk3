@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import colorsys
+import datetime
 import json
 import math
 import re
 import shutil
+import struct
 import subprocess
 import urllib.parse
+import zoneinfo
 from pathlib import Path
 
 import cairo
@@ -17,7 +20,7 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
 from spices import build_themes_add_remove_section
 from widgets import (
@@ -52,6 +55,409 @@ THEME_FAMILIES = [
     ("Mint-L", "Mint-L"),
     ("Mint-X", "Mint-X"),
 ]
+
+
+def _find_theme_dir(name: str, search_dirs: list[Path], subdir: str) -> Path | None:
+    for base in search_dirs:
+        candidate = base / name / subdir
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _load_theme_png_thumb(
+    name: str,
+    search_dirs: list[Path],
+    subdir: str,
+    width: int,
+    height: int,
+) -> GdkPixbuf.Pixbuf | None:
+    d = _find_theme_dir(name, search_dirs, subdir)
+    if d is None:
+        return None
+    for fname in ("thumbnail.png", "thumbnail-dark.png"):
+        p = d / fname
+        if p.is_file():
+            try:
+                return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), width, height, True)
+            except Exception:
+                pass
+    return None
+
+
+def _load_icon_theme_thumb(name: str, icon_size: int = 24) -> GdkPixbuf.Pixbuf | None:
+    """Render a horizontal strip of 3 representative icons from the given icon theme."""
+    try:
+        it = Gtk.IconTheme()
+        it.set_custom_theme(name)
+        sample_names = [
+            ("folder", "inode-directory"),
+            ("text-x-generic", "document-open"),
+            ("applications-system", "preferences-system"),
+        ]
+        pixbufs: list[GdkPixbuf.Pixbuf] = []
+        for candidates in sample_names:
+            pb = None
+            for icon_name in candidates:
+                info = it.lookup_icon(icon_name, icon_size, Gtk.IconLookupFlags.FORCE_SIZE)
+                if info is not None:
+                    try:
+                        pb = info.load_icon()
+                        break
+                    except Exception:
+                        pass
+            if pb is not None:
+                pixbufs.append(pb)
+        if not pixbufs:
+            return None
+
+        gap = 4
+        total_w = len(pixbufs) * icon_size + (len(pixbufs) - 1) * gap
+        canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, total_w, icon_size)
+        canvas.fill(0x00000000)
+        for idx, pb in enumerate(pixbufs):
+            scaled = pb
+            if pb.get_width() != icon_size or pb.get_height() != icon_size:
+                scaled = pb.scale_simple(icon_size, icon_size, GdkPixbuf.InterpType.BILINEAR)
+            if scaled is not None:
+                scaled.composite(
+                    canvas,
+                    idx * (icon_size + gap),
+                    0,
+                    icon_size,
+                    icon_size,
+                    idx * (icon_size + gap),
+                    0,
+                    1.0,
+                    1.0,
+                    GdkPixbuf.InterpType.BILINEAR,
+                    255,
+                )
+        return canvas
+    except Exception:
+        return None
+
+
+def _load_xcursor_pixbuf(cursor_file: Path, target_size: int = 32) -> GdkPixbuf.Pixbuf | None:
+    """Parse an Xcursor binary file and return a GdkPixbuf for the best-matching size."""
+    try:
+        data = cursor_file.read_bytes()
+        if len(data) < 16 or data[:4] != b"Xcur":
+            return None
+        _magic, header_size, _version, ntoc = struct.unpack_from("<4sIII", data, 0)
+        best_pos = None
+        best_diff = 10**9
+        offset = header_size
+        for _ in range(ntoc):
+            if offset + 12 > len(data):
+                break
+            ctype, subtype, pos = struct.unpack_from("<III", data, offset)
+            offset += 12
+            if ctype == 0xFFFD0002:  # XCURSOR_IMAGE_TYPE
+                diff = abs(subtype - target_size)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_pos = pos
+        if best_pos is None or best_pos + 36 > len(data):
+            return None
+        _chdr, _ct, _cs, _cv, w, h, _xh, _yh, _delay = struct.unpack_from("<9I", data, best_pos)
+        pixel_start = best_pos + 36
+        nbytes = w * h * 4
+        if w <= 0 or h <= 0 or w > 512 or h > 512 or pixel_start + nbytes > len(data):
+            return None
+        raw = data[pixel_start : pixel_start + nbytes]
+        rgba = bytearray(nbytes)
+        for i in range(0, nbytes, 4):
+            b, g, r, a = raw[i], raw[i + 1], raw[i + 2], raw[i + 3]
+            if a and a < 255:
+                r = min(255, (r * 255) // a)
+                g = min(255, (g * 255) // a)
+                b = min(255, (b * 255) // a)
+            rgba[i] = r
+            rgba[i + 1] = g
+            rgba[i + 2] = b
+            rgba[i + 3] = a
+        pb = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes(rgba)),
+            GdkPixbuf.Colorspace.RGB,
+            True,
+            8,
+            w,
+            h,
+            w * 4,
+        )
+        if w != target_size or h != target_size:
+            scale = min(target_size / w, target_size / h)
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            pb = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+        return pb
+    except Exception:
+        return None
+
+
+def _load_cursor_theme_thumb(name: str, size: int = 28) -> GdkPixbuf.Pixbuf | None:
+    icon_dirs = [
+        Path.home() / ".icons",
+        Path.home() / ".local/share/icons",
+        Path("/usr/share/icons"),
+    ]
+    for base in icon_dirs:
+        cdir = base / name / "cursors"
+        if not cdir.is_dir():
+            continue
+        for cname in ("left_ptr", "default", "arrow", "top_left_arrow"):
+            cfile = cdir / cname
+            if cfile.is_file():
+                pb = _load_xcursor_pixbuf(cfile, size)
+                if pb is not None:
+                    return pb
+    return None
+
+
+def _group_theme_options(options: list[tuple[str, str]]) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Group themes by family prefix (e.g., Mint-Y, Mint-L, Mint-X) like Cinnamon."""
+    by_prefix: dict[str, list[tuple[str, str]]] = {}
+    for val, label in options:
+        if val.startswith("Mint-Y"):
+            prefix = "Mint-Y"
+        elif val.startswith("Mint-L"):
+            prefix = "Mint-L"
+        elif val.startswith("Mint-X"):
+            prefix = "Mint-X"
+        elif "-" in val:
+            prefix = val.split("-", 1)[0]
+        else:
+            prefix = ""
+        by_prefix.setdefault(prefix, []).append((val, label))
+
+    grouped: list[tuple[str, list[tuple[str, str]]]] = []
+    singles: list[tuple[str, str]] = []
+    for prefix in sorted(by_prefix.keys(), key=lambda s: (s == "", s.lower())):
+        items = by_prefix[prefix]
+        if prefix and len(items) >= 2:
+            grouped.append((prefix, items))
+        else:
+            singles.extend(items)
+    if singles:
+        singles.sort(key=lambda pair: pair[1].lower())
+        grouped.insert(0, ("General" if grouped else "Installed", singles))
+    return grouped
+
+
+class ThemeChooserCard(Gtk.Button):
+    """Grid card with a large preview thumbnail that opens a theme picker sub-page."""
+
+    def __init__(
+        self,
+        title: str,
+        thumb_loader,
+        card_thumb_size: tuple[int, int],
+        settings,
+        key: str,
+        on_open,
+        fallback_icon: str = "preferences-desktop-theme-symbolic",
+    ) -> None:
+        super().__init__()
+        self._thumb_loader = thumb_loader
+        self._card_thumb_size = card_thumb_size
+        self._settings = settings
+        self._key = key
+        self._fallback_icon = fallback_icon
+
+        self.set_hexpand(True)
+        self.get_style_context().add_class("theme-grid-card")
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vbox.set_halign(Gtk.Align.CENTER)
+        vbox.set_valign(Gtk.Align.CENTER)
+
+        title_lbl = Gtk.Label(label=title)
+        title_lbl.get_style_context().add_class("theme-card-category")
+        vbox.pack_start(title_lbl, False, False, 0)
+
+        self._btn_img = Gtk.Image()
+        self._btn_img.set_size_request(140, 84)
+        vbox.pack_start(self._btn_img, False, False, 0)
+
+        name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        name_box.set_halign(Gtk.Align.CENTER)
+        self._btn_lbl = Gtk.Label(label="")
+        self._btn_lbl.set_ellipsize(3)
+        self._btn_lbl.set_max_width_chars(24)
+        self._btn_lbl.get_style_context().add_class("theme-card-active")
+        arrow = Gtk.Image.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU)
+        name_box.pack_start(self._btn_lbl, False, False, 0)
+        name_box.pack_start(arrow, False, False, 0)
+        vbox.pack_start(name_box, False, False, 0)
+
+        self.add(vbox)
+        self.connect("clicked", lambda _b: on_open())
+
+        if self._settings is not None:
+            self._settings.connect(f"changed::{self._key}", lambda *_a: self.sync_button())
+        self.sync_button()
+
+    def sync_button(self) -> None:
+        cur = self._settings.get_string(self._key) if self._settings is not None else ""
+        self._btn_lbl.set_text(cur or "None")
+        bw, bh = self._card_thumb_size
+        pb = self._thumb_loader(cur, bw, bh) if cur else None
+        if pb is not None:
+            self._btn_img.set_from_pixbuf(pb)
+        else:
+            self._btn_img.set_from_icon_name(self._fallback_icon, Gtk.IconSize.DIALOG)
+
+
+class ThemePickerSubPage(SettingsPage):
+    """Full sub-page with grouped 4-column thumbnail grids and live search."""
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str,
+        options: list[tuple[str, str]],
+        thumb_loader,
+        grid_thumb_size: tuple[int, int],
+        settings,
+        key: str,
+        on_back,
+        fallback_icon: str = "preferences-desktop-theme-symbolic",
+    ) -> None:
+        super().__init__(
+            title,
+            subtitle,
+            back_label="Advanced Theme Settings",
+            on_back=on_back,
+        )
+        self._options = list(options)
+        self._thumb_loader = thumb_loader
+        self._grid_thumb_size = grid_thumb_size
+        self._settings = settings
+        self._key = key
+        self._fallback_icon = fallback_icon
+        self._built = False
+        self._sections: list[tuple[Gtk.Box, Gtk.FlowBox, list[tuple[str, Gtk.RadioButton]]]] = []
+        self._all_buttons: list[tuple[str, Gtk.RadioButton]] = []
+
+        self._search = Gtk.SearchEntry()
+        self._search.set_placeholder_text(f"Search {title.lower()}…")
+        self._search.connect("search-changed", self._on_filter_changed)
+        self.add_group(self._search)
+
+        self._sections_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        self.add_group(self._sections_box)
+
+        if self._settings is not None:
+            self._settings.connect(f"changed::{self._key}", lambda *_a: self._sync_active())
+
+    def _current_value(self) -> str:
+        return self._settings.get_string(self._key) if self._settings is not None else ""
+
+    def _sync_active(self) -> None:
+        cur = self._current_value()
+        for val, btn in self._all_buttons:
+            if val == cur and not btn.get_active():
+                btn.set_active(True)
+
+    def ensure_built(self) -> None:
+        if not self._built:
+            self._rebuild_grid()
+        else:
+            self._sync_active()
+
+    def set_options(self, options: list[tuple[str, str]]) -> None:
+        self._options = list(options)
+        self._built = False
+
+    def _rebuild_grid(self) -> None:
+        for child in self._sections_box.get_children():
+            self._sections_box.remove(child)
+        self._sections.clear()
+        self._all_buttons.clear()
+
+        cur = self._current_value()
+        gw, gh = self._grid_thumb_size
+        first_rb: Gtk.RadioButton | None = None
+
+        for group_name, items in _group_theme_options(self._options):
+            sec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            sec_lbl = Gtk.Label(label=group_name)
+            sec_lbl.set_xalign(0)
+            sec_lbl.get_style_context().add_class("group-title")
+            sec_box.pack_start(sec_lbl, False, False, 0)
+
+            flow = Gtk.FlowBox()
+            flow.set_valign(Gtk.Align.START)
+            flow.set_max_children_per_line(4)
+            flow.set_min_children_per_line(2)
+            flow.set_homogeneous(True)
+            flow.set_selection_mode(Gtk.SelectionMode.NONE)
+            flow.set_row_spacing(8)
+            flow.set_column_spacing(8)
+
+            sec_buttons: list[tuple[str, Gtk.RadioButton]] = []
+            for val, label in items:
+                rb = Gtk.RadioButton.new_from_widget(first_rb)
+                rb.set_mode(False)
+                rb.get_style_context().add_class("theme-popover-tile")
+                if first_rb is None:
+                    first_rb = rb
+
+                vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                vbox.set_halign(Gtk.Align.CENTER)
+
+                pb = self._thumb_loader(val, gw, gh)
+                if pb is not None:
+                    img = Gtk.Image.new_from_pixbuf(pb)
+                else:
+                    img = Gtk.Image.new_from_icon_name(self._fallback_icon, Gtk.IconSize.DIALOG)
+                    img.set_pixel_size(min(gw, gh))
+                img.set_size_request(gw, gh)
+                vbox.pack_start(img, False, False, 0)
+
+                lbl = Gtk.Label(label=label)
+                lbl.set_ellipsize(3)
+                lbl.set_max_width_chars(18)
+                lbl.get_style_context().add_class("theme-tile-label")
+                vbox.pack_start(lbl, False, False, 0)
+
+                rb.add(vbox)
+                if val == cur:
+                    rb.set_active(True)
+
+                def _on_toggled(b: Gtk.RadioButton, v: str = val) -> None:
+                    if b.get_active() and self._settings is not None:
+                        if self._settings.get_string(self._key) != v:
+                            self._settings.set_string(self._key, v)
+
+                rb.connect("toggled", _on_toggled)
+                sec_buttons.append((val, rb))
+                self._all_buttons.append((val, rb))
+                flow.add(rb)
+
+            sec_box.pack_start(flow, False, False, 0)
+            self._sections_box.pack_start(sec_box, False, False, 0)
+            self._sections.append((sec_box, flow, sec_buttons))
+
+        self._sections_box.show_all()
+        self._built = True
+
+    def _on_filter_changed(self, entry: Gtk.SearchEntry) -> None:
+        q = entry.get_text().strip().lower()
+        for sec_box, flow, sec_buttons in self._sections:
+            any_visible = False
+            for child in flow.get_children():
+                btn = child.get_child()
+                matched = True
+                for val, rb in sec_buttons:
+                    if rb is btn:
+                        matched = not q or q in val.lower()
+                        break
+                child.set_visible(matched)
+                if matched:
+                    any_visible = True
+            sec_box.set_visible(any_visible)
 
 
 def _discover_themes(subdir: str, search_dirs: list[Path]) -> list[tuple[str, str]]:
@@ -827,66 +1233,135 @@ def build_appearance_page() -> Gtk.Widget:
     adv_sub_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
     adv_sub_stack.set_transition_duration(140)
 
-    adv_group = SettingsGroup("Theme Components")
-    gtk_combo_row: ComboRow | None = None
-    cinn_combo_row: ComboRow | None = None
+    adv_group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    adv_grid_lbl = Gtk.Label(label="Theme Components")
+    adv_grid_lbl.set_xalign(0)
+    adv_grid_lbl.get_style_context().add_class("group-title")
+    adv_group.pack_start(adv_grid_lbl, False, False, 0)
 
+    theme_grid = Gtk.Grid()
+    theme_grid.set_row_spacing(12)
+    theme_grid.set_column_spacing(12)
+    theme_grid.set_column_homogeneous(True)
+    theme_grid.set_row_homogeneous(True)
+
+    gtk_picker_page: ThemePickerSubPage | None = None
+    cinn_picker_page: ThemePickerSubPage | None = None
+    gtk_chooser_card: ThemeChooserCard | None = None
+    cinn_chooser_card: ThemeChooserCard | None = None
+
+    def _add_theme_picker(
+        page_name: str,
+        title: str,
+        subtitle: str,
+        options: list[tuple[str, str]],
+        thumb_loader,
+        card_thumb_size: tuple[int, int],
+        grid_thumb_size: tuple[int, int],
+        settings,
+        key: str,
+        fallback_icon: str,
+    ) -> tuple[ThemeChooserCard, ThemePickerSubPage]:
+        sub_page = ThemePickerSubPage(
+            title=title,
+            subtitle=subtitle,
+            options=options,
+            thumb_loader=thumb_loader,
+            grid_thumb_size=grid_thumb_size,
+            settings=settings,
+            key=key,
+            on_back=lambda: appearance_stack.set_visible_child_name("advanced"),
+            fallback_icon=fallback_icon,
+        )
+        appearance_stack.add_named(sub_page, page_name)
+
+        def _open() -> None:
+            sub_page.ensure_built()
+            appearance_stack.set_visible_child_name(page_name)
+
+        card = ThemeChooserCard(
+            title=title,
+            thumb_loader=thumb_loader,
+            card_thumb_size=card_thumb_size,
+            settings=settings,
+            key=key,
+            on_open=_open,
+            fallback_icon=fallback_icon,
+        )
+        return card, sub_page
+
+    cards: list[ThemeChooserCard] = []
+    if cursor_themes:
+        card, _sub = _add_theme_picker(
+            "pick-cursor",
+            "Mouse Pointer",
+            "Choose a cursor theme used across the desktop.",
+            cursor_themes,
+            thumb_loader=lambda name, w, h: _load_cursor_theme_thumb(name, size=min(w, h)),
+            card_thumb_size=(40, 40),
+            grid_thumb_size=(40, 40),
+            settings=iface,
+            key="cursor-theme",
+            fallback_icon="input-mouse-symbolic",
+        )
+        cards.append(card)
     if gtk_themes:
-        gtk_combo_row = ComboRow(
+        gtk_chooser_card, gtk_picker_page = _add_theme_picker(
+            "pick-gtk",
             "Applications",
+            "Choose the GTK theme used by application windows.",
             gtk_themes,
-            subtitle="GTK theme used by application windows",
+            thumb_loader=lambda name, w, h: _load_theme_png_thumb(name, theme_dirs, "gtk-3.0", w, h),
+            card_thumb_size=(140, 84),
+            grid_thumb_size=(120, 72),
             settings=iface,
             key="gtk-theme",
+            fallback_icon="preferences-desktop-theme-symbolic",
         )
-        adv_group.add_row(gtk_combo_row)
+        cards.append(gtk_chooser_card)
+    if icon_themes:
+        card, _sub = _add_theme_picker(
+            "pick-icons",
+            "Icons",
+            "Choose the icon set for apps, folders, and the system tray.",
+            icon_themes,
+            thumb_loader=lambda name, w, h: _load_icon_theme_thumb(name, icon_size=32),
+            card_thumb_size=(120, 36),
+            grid_thumb_size=(104, 32),
+            settings=iface,
+            key="icon-theme",
+            fallback_icon="folder-symbolic",
+        )
+        cards.append(card)
     if cinn_themes:
-        cinn_combo_row = ComboRow(
+        cinn_chooser_card, cinn_picker_page = _add_theme_picker(
+            "pick-cinnamon",
             "Desktop",
+            "Choose the Cinnamon theme for panels, menus, and notifications.",
             cinn_themes,
-            subtitle="Panel, menu, and notification styling",
+            thumb_loader=lambda name, w, h: _load_theme_png_thumb(name, theme_dirs, "cinnamon", w, h),
+            card_thumb_size=(140, 84),
+            grid_thumb_size=(120, 72),
             settings=cinn_theme,
             key="name",
+            fallback_icon="preferences-desktop-theme-symbolic",
         )
-        adv_group.add_row(cinn_combo_row)
-    if icon_themes:
-        adv_group.add_row(
-            ComboRow(
-                "Icons",
-                icon_themes,
-                subtitle="Icon set for apps, folders, and system tray",
-                settings=iface,
-                key="icon-theme",
-            )
-        )
-    if cursor_themes:
-        adv_group.add_row(
-            ComboRow(
-                "Mouse Pointer",
-                cursor_themes,
-                subtitle="Cursor theme used across the desktop",
-                settings=iface,
-                key="cursor-theme",
-            )
-        )
+        cards.append(cinn_chooser_card)
+
+    for idx, card in enumerate(cards):
+        theme_grid.attach(card, idx % 2, idx // 2, 1, 1)
+
+    adv_group.pack_start(theme_grid, False, False, 0)
 
     def _refresh_theme_dropdowns() -> None:
-        if gtk_combo_row is not None and iface:
-            cur = iface.get_string("gtk-theme")
-            gtk_combo_row._updating = True
-            gtk_combo_row.combo.remove_all()
-            for val, lbl in _discover_themes("gtk-3.0", theme_dirs):
-                gtk_combo_row.combo.append(val, lbl)
-            gtk_combo_row.combo.set_active_id(cur)
-            gtk_combo_row._updating = False
-        if cinn_combo_row is not None and cinn_theme:
-            cur = cinn_theme.get_string("name")
-            cinn_combo_row._updating = True
-            cinn_combo_row.combo.remove_all()
-            for val, lbl in _discover_themes("cinnamon", theme_dirs):
-                cinn_combo_row.combo.append(val, lbl)
-            cinn_combo_row.combo.set_active_id(cur)
-            cinn_combo_row._updating = False
+        if gtk_picker_page is not None:
+            gtk_picker_page.set_options(_discover_themes("gtk-3.0", theme_dirs))
+        if gtk_chooser_card is not None:
+            gtk_chooser_card.sync_button()
+        if cinn_picker_page is not None:
+            cinn_picker_page.set_options(_discover_themes("cinnamon", theme_dirs))
+        if cinn_chooser_card is not None:
+            cinn_chooser_card.sync_button()
 
     add_remove_box = build_themes_add_remove_section(on_themes_changed=_refresh_theme_dropdowns)
 
@@ -1651,6 +2126,159 @@ def build_windows_page() -> SettingsPage:
         )
     )
     page.add_group(workspaces)
+
+    # --- Hot Corners (org.cinnamon -> hotcorner-layout) ---
+    cinn_core = safe_settings("org.cinnamon")
+    hc_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    hc_lbl = Gtk.Label(label="Hot Corners")
+    hc_lbl.set_xalign(0)
+    hc_lbl.get_style_context().add_class("group-title")
+    hc_section.pack_start(hc_lbl, False, False, 0)
+
+    hc_desc = Gtk.Label(
+        label="Trigger actions by moving your mouse pointer into a corner of the screen."
+    )
+    hc_desc.set_xalign(0)
+    hc_desc.set_line_wrap(True)
+    hc_desc.get_style_context().add_class("group-description")
+    hc_section.pack_start(hc_desc, False, False, 0)
+
+    hc_grid = Gtk.Grid()
+    hc_grid.set_row_spacing(12)
+    hc_grid.set_column_spacing(12)
+    hc_grid.set_column_homogeneous(True)
+
+    HC_ACTIONS = [
+        ("expo", "Show all workspaces"),
+        ("scale", "Show all windows"),
+        ("desktop", "Show the desktop"),
+        ("custom", "Run a command"),
+    ]
+    HC_CORNERS = [
+        (0, "Top-Left", 0, 0),
+        (1, "Top-Right", 1, 0),
+        (2, "Bottom-Left", 0, 1),
+        (3, "Bottom-Right", 1, 1),
+    ]
+
+    hc_updating = {"flag": False}
+    hc_widgets: list[dict] = []
+
+    def _read_hc_layout() -> list[tuple[str, bool, int]]:
+        raw = list(cinn_core.get_strv("hotcorner-layout")) if cinn_core is not None else []
+        while len(raw) < 4:
+            raw.append("expo:false:0")
+        parsed: list[tuple[str, bool, int]] = []
+        for item in raw[:4]:
+            parts = item.rsplit(":", 2)
+            if len(parts) == 3:
+                func, en, delay = parts
+                try:
+                    delay_int = int(delay)
+                except ValueError:
+                    delay_int = 0
+                parsed.append((func, en == "true", delay_int))
+            else:
+                parsed.append(("expo", False, 0))
+        return parsed
+
+    def _write_hc_layout() -> None:
+        if hc_updating["flag"] or cinn_core is None:
+            return
+        out: list[str] = []
+        for w in hc_widgets:
+            aid = w["combo"].get_active_id() or "expo"
+            func = w["cmd"].get_text() if aid == "custom" else aid
+            en = "true" if w["switch"].get_active() else "false"
+            delay = str(int(w["delay"].get_value()))
+            out.append(f"{func}:{en}:{delay}")
+        cinn_core.set_strv("hotcorner-layout", out)
+
+    def _sync_hc_ui(*_a) -> None:
+        hc_updating["flag"] = True
+        try:
+            items = _read_hc_layout()
+            for idx, w in enumerate(hc_widgets):
+                func, enabled, delay = items[idx]
+                w["switch"].set_active(enabled)
+                if func in ("expo", "scale", "desktop"):
+                    w["combo"].set_active_id(func)
+                    w["cmd"].set_visible(False)
+                else:
+                    w["combo"].set_active_id("custom")
+                    if w["cmd"].get_text() != func:
+                        w["cmd"].set_text(func)
+                    w["cmd"].set_visible(True)
+                w["delay"].set_value(delay)
+                w["combo"].set_sensitive(enabled)
+                w["cmd"].set_sensitive(enabled)
+                w["delay"].set_sensitive(enabled)
+        finally:
+            hc_updating["flag"] = False
+
+    for idx, corner_name, col, row_idx in HC_CORNERS:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("theme-grid-card")
+
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        clbl = Gtk.Label(label=corner_name)
+        clbl.set_xalign(0)
+        clbl.get_style_context().add_class("row-title")
+        sw = Gtk.Switch()
+        sw.set_valign(Gtk.Align.CENTER)
+        top_bar.pack_start(clbl, True, True, 0)
+        top_bar.pack_end(sw, False, False, 0)
+        card.pack_start(top_bar, False, False, 0)
+
+        combo = Gtk.ComboBoxText()
+        for aid, albl in HC_ACTIONS:
+            combo.append(aid, albl)
+        card.pack_start(combo, False, False, 0)
+
+        cmd_entry = Gtk.Entry()
+        cmd_entry.set_placeholder_text("Type a command…")
+        cmd_entry.set_no_show_all(True)
+        card.pack_start(cmd_entry, False, False, 0)
+
+        delay_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dlbl = Gtk.Label(label="Hover delay (ms)")
+        dlbl.set_xalign(0)
+        dlbl.get_style_context().add_class("row-subtitle")
+        delay_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=0, lower=0, upper=1000, step_increment=50),
+            digits=0,
+        )
+        delay_box.pack_start(dlbl, True, True, 0)
+        delay_box.pack_end(delay_spin, False, False, 0)
+        card.pack_start(delay_box, False, False, 0)
+
+        w_info = {"switch": sw, "combo": combo, "cmd": cmd_entry, "delay": delay_spin}
+        hc_widgets.append(w_info)
+
+        def _on_corner_changed(_widget, *_args, info=w_info) -> None:
+            if hc_updating["flag"]:
+                return
+            en = info["switch"].get_active()
+            is_custom = info["combo"].get_active_id() == "custom"
+            info["cmd"].set_visible(is_custom)
+            info["combo"].set_sensitive(en)
+            info["cmd"].set_sensitive(en)
+            info["delay"].set_sensitive(en)
+            _write_hc_layout()
+
+        sw.connect("notify::active", _on_corner_changed)
+        combo.connect("changed", _on_corner_changed)
+        cmd_entry.connect("changed", _on_corner_changed)
+        delay_spin.connect("value-changed", _on_corner_changed)
+
+        hc_grid.attach(card, col, row_idx, 1, 1)
+
+    if cinn_core is not None:
+        cinn_core.connect("changed::hotcorner-layout", _sync_hc_ui)
+    _sync_hc_ui()
+
+    hc_section.pack_start(hc_grid, False, False, 0)
+    page.add_group(hc_section)
     return page
 
 
@@ -1811,40 +2439,3257 @@ def build_privacy_page() -> SettingsPage:
     return page
 
 
+def _build_timezone_index() -> dict[str, list[tuple[str, str]]]:
+    """Return {region: [(tz_id, city_label), ...]} for standard IANA timezones."""
+    skip_prefixes = {"Etc", "SystemV", "US", "Canada", "Mexico", "Brazil", "Chile", "posix", "right"}
+    regions: dict[str, list[tuple[str, str]]] = {}
+    for tz in sorted(zoneinfo.available_timezones()):
+        if "/" not in tz:
+            continue
+        region, city = tz.split("/", 1)
+        if region in skip_prefixes:
+            continue
+        regions.setdefault(region, []).append((tz, city.replace("_", " ")))
+    return regions
+
+
 def build_clock_page() -> SettingsPage:
     page = SettingsPage(
-        "Date & Clock",
-        "Configure how the date and time are displayed across Cinnamon.",
+        "Date & Time",
+        "Set your time zone, network time synchronization, date, time, and clock format.",
     )
     iface = safe_settings("org.cinnamon.desktop.interface")
+    gnome_iface = safe_settings("org.gnome.desktop.interface")
 
-    group = SettingsGroup("Clock Format")
-    group.add_row(
-        SwitchRow(
-            "Use 24-Hour Clock",
-            subtitle="Display time in 24-hour format instead of AM/PM",
-            settings=iface,
-            key="clock-use-24h",
+    # Connect to systemd-timedated over system D-Bus
+    timedate_proxy: Gio.DBusProxy | None = None
+    try:
+        timedate_proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SYSTEM,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            "org.freedesktop.timedate1",
+            "/org/freedesktop/timedate1",
+            "org.freedesktop.timedate1",
+            None,
         )
+    except Exception:
+        timedate_proxy = None
+
+    def _get_current_tz() -> str:
+        if timedate_proxy is not None:
+            prop = timedate_proxy.get_cached_property("Timezone")
+            if prop is not None:
+                return prop.get_string()
+        return "UTC"
+
+    def _get_ntp_state() -> tuple[bool, bool]:
+        if timedate_proxy is not None:
+            can_ntp = timedate_proxy.get_cached_property("CanNTP")
+            ntp = timedate_proxy.get_cached_property("NTP")
+            return (
+                bool(can_ntp.get_boolean()) if can_ntp is not None else False,
+                bool(ntp.get_boolean()) if ntp is not None else False,
+            )
+        return False, False
+
+    def _set_timezone_async(tz_name: str) -> None:
+        if timedate_proxy is None or not tz_name:
+            return
+        timedate_proxy.call(
+            "SetTimezone",
+            GLib.Variant("(sb)", (tz_name, True)),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            None,
+        )
+
+    def _set_ntp_async(enabled: bool) -> None:
+        if timedate_proxy is None:
+            return
+        timedate_proxy.call(
+            "SetNTP",
+            GLib.Variant("(bb)", (enabled, True)),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            None,
+        )
+
+    def _set_time_async(epoch_seconds: int) -> None:
+        if timedate_proxy is None:
+            return
+        timedate_proxy.call(
+            "SetTime",
+            GLib.Variant("(xbb)", (int(epoch_seconds) * 1_000_000, False, True)),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            None,
+        )
+
+    # --- Time Zone section (Interactive Map + Region/City) ---
+    tz_group = SettingsGroup("Time Zone")
+    tz_regions = _build_timezone_index()
+    updating_tz = {"flag": False}
+
+    tz_map = None
+    try:
+        gi.require_version("TimezoneMap", "1.0")
+        from gi.repository import TimezoneMap  # type: ignore[import-untyped]
+
+        tz_map = TimezoneMap.TimezoneMap.new()
+        tz_map.set_size_request(-1, 240)
+        map_row = Gtk.ListBoxRow()
+        map_row.set_activatable(False)
+        map_row.add(tz_map)
+        tz_group.add_row(map_row)
+    except Exception:
+        tz_map = None
+
+    region_combo = Gtk.ComboBoxText()
+    city_combo = Gtk.ComboBoxText()
+    for reg in sorted(tz_regions.keys()):
+        region_combo.append(reg, reg)
+
+    def _populate_cities(region: str, select_tz: str | None = None) -> None:
+        city_combo.remove_all()
+        for tz_id, city_lbl in tz_regions.get(region, []):
+            city_combo.append(tz_id, city_lbl)
+        if select_tz:
+            city_combo.set_active_id(select_tz)
+        elif tz_regions.get(region):
+            city_combo.set_active(0)
+
+    def _sync_tz_ui(tz_name: str) -> None:
+        updating_tz["flag"] = True
+        try:
+            if tz_map is not None and tz_name:
+                tz_map.set_timezone(tz_name)
+            if "/" in tz_name:
+                reg = tz_name.split("/", 1)[0]
+                if reg in tz_regions:
+                    region_combo.set_active_id(reg)
+                    _populate_cities(reg, select_tz=tz_name)
+        finally:
+            updating_tz["flag"] = False
+
+    def _on_region_changed(cb: Gtk.ComboBoxText) -> None:
+        if updating_tz["flag"]:
+            return
+        reg = cb.get_active_id()
+        if not reg:
+            return
+        updating_tz["flag"] = True
+        _populate_cities(reg)
+        updating_tz["flag"] = False
+        tz_id = city_combo.get_active_id()
+        if tz_id:
+            if tz_map is not None:
+                tz_map.set_timezone(tz_id)
+            _set_timezone_async(tz_id)
+
+    def _on_city_changed(cb: Gtk.ComboBoxText) -> None:
+        if updating_tz["flag"]:
+            return
+        tz_id = cb.get_active_id()
+        if tz_id:
+            if tz_map is not None:
+                tz_map.set_timezone(tz_id)
+            _set_timezone_async(tz_id)
+
+    if tz_map is not None:
+        def _on_map_location_changed(_m, location) -> None:
+            if updating_tz["flag"] or location is None:
+                return
+            zone = location.get_property("zone")
+            if zone:
+                _sync_tz_ui(zone)
+                _set_timezone_async(zone)
+
+        tz_map.connect("location-changed", _on_map_location_changed)
+
+    region_combo.connect("changed", _on_region_changed)
+    city_combo.connect("changed", _on_city_changed)
+
+    def _make_combo_row(title: str, subtitle: str, combo: Gtk.ComboBoxText) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.set_activatable(False)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        hbox.set_valign(Gtk.Align.CENTER)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tl = Gtk.Label(label=title)
+        tl.set_xalign(0)
+        tl.get_style_context().add_class("row-title")
+        sl = Gtk.Label(label=subtitle)
+        sl.set_xalign(0)
+        sl.get_style_context().add_class("row-subtitle")
+        tbox.pack_start(tl, False, False, 0)
+        tbox.pack_start(sl, False, False, 0)
+        hbox.pack_start(tbox, True, True, 0)
+        combo.set_valign(Gtk.Align.CENTER)
+        hbox.pack_end(combo, False, False, 0)
+        row.add(hbox)
+        return row
+
+    tz_group.add_row(_make_combo_row("Region", "Geographic region", region_combo))
+    tz_group.add_row(_make_combo_row("City", "Closest city in your time zone", city_combo))
+    _sync_tz_ui(_get_current_tz())
+    page.add_group(tz_group)
+
+    # --- Date & Time (Network Time + Manual Date/Time) ---
+    dt_group = SettingsGroup("Date & Time")
+    can_ntp, ntp_on = _get_ntp_state()
+    updating_ntp = {"flag": False}
+
+    ntp_row = Gtk.ListBoxRow()
+    ntp_row.set_activatable(False)
+    ntp_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    ntp_tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    ntp_tl = Gtk.Label(label="Network Time")
+    ntp_tl.set_xalign(0)
+    ntp_tl.get_style_context().add_class("row-title")
+    ntp_sl = Gtk.Label(label="Automatically synchronize date and time over the internet")
+    ntp_sl.set_xalign(0)
+    ntp_sl.get_style_context().add_class("row-subtitle")
+    ntp_tbox.pack_start(ntp_tl, False, False, 0)
+    ntp_tbox.pack_start(ntp_sl, False, False, 0)
+    ntp_hbox.pack_start(ntp_tbox, True, True, 0)
+    ntp_switch = Gtk.Switch()
+    ntp_switch.set_valign(Gtk.Align.CENTER)
+    ntp_switch.set_active(ntp_on)
+    ntp_switch.set_sensitive(can_ntp and timedate_proxy is not None)
+    ntp_hbox.pack_end(ntp_switch, False, False, 0)
+    ntp_row.add(ntp_hbox)
+    dt_group.add_row(ntp_row)
+
+    # Manual Date row with Calendar popover
+    now = datetime.datetime.now()
+    selected_date = {"year": now.year, "month": now.month, "day": now.day}
+
+    date_row = Gtk.ListBoxRow()
+    date_row.set_activatable(False)
+    date_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    date_tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    date_tl = Gtk.Label(label="Date")
+    date_tl.set_xalign(0)
+    date_tl.get_style_context().add_class("row-title")
+    date_sl = Gtk.Label(label="Set the system date manually when Network Time is off")
+    date_sl.set_xalign(0)
+    date_sl.get_style_context().add_class("row-subtitle")
+    date_tbox.pack_start(date_tl, False, False, 0)
+    date_tbox.pack_start(date_sl, False, False, 0)
+    date_hbox.pack_start(date_tbox, True, True, 0)
+
+    date_btn = Gtk.Button(label=now.strftime("%B %d, %Y"))
+    date_btn.set_valign(Gtk.Align.CENTER)
+    date_btn.get_style_context().add_class("pill-button")
+    date_hbox.pack_end(date_btn, False, False, 0)
+    date_row.add(date_hbox)
+    dt_group.add_row(date_row)
+
+    cal_popover = Gtk.Popover.new(date_btn)
+    cal = Gtk.Calendar()
+    cal.select_month(now.month - 1, now.year)
+    cal.select_day(now.day)
+    cal.set_margin_top(8)
+    cal.set_margin_bottom(8)
+    cal.set_margin_start(8)
+    cal.set_margin_end(8)
+    cal.show()
+    cal_popover.add(cal)
+    date_btn.connect("clicked", lambda _b: cal_popover.popup())
+
+    # Manual Time row (Hour : Minute + Apply)
+    time_row = Gtk.ListBoxRow()
+    time_row.set_activatable(False)
+    time_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    time_tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    time_tl = Gtk.Label(label="Time")
+    time_tl.set_xalign(0)
+    time_tl.get_style_context().add_class("row-title")
+    time_sl = Gtk.Label(label="Set the system time manually when Network Time is off")
+    time_sl.set_xalign(0)
+    time_sl.get_style_context().add_class("row-subtitle")
+    time_tbox.pack_start(time_tl, False, False, 0)
+    time_tbox.pack_start(time_sl, False, False, 0)
+    time_hbox.pack_start(time_tbox, True, True, 0)
+
+    time_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    time_controls.set_valign(Gtk.Align.CENTER)
+    hour_spin = Gtk.SpinButton(
+        adjustment=Gtk.Adjustment(value=now.hour, lower=0, upper=23, step_increment=1),
+        digits=0,
     )
-    group.add_row(
+    hour_spin.set_wrap(True)
+    min_spin = Gtk.SpinButton(
+        adjustment=Gtk.Adjustment(value=now.minute, lower=0, upper=59, step_increment=1),
+        digits=0,
+    )
+    min_spin.set_wrap(True)
+    apply_time_btn = Gtk.Button(label="Set")
+    apply_time_btn.get_style_context().add_class("pill-button")
+    time_controls.pack_start(hour_spin, False, False, 0)
+    time_controls.pack_start(Gtk.Label(label=":"), False, False, 0)
+    time_controls.pack_start(min_spin, False, False, 0)
+    time_controls.pack_start(apply_time_btn, False, False, 4)
+    time_hbox.pack_end(time_controls, False, False, 0)
+    time_row.add(time_hbox)
+    dt_group.add_row(time_row)
+
+    def _apply_manual_datetime() -> None:
+        try:
+            dt = datetime.datetime(
+                selected_date["year"],
+                selected_date["month"],
+                selected_date["day"],
+                int(hour_spin.get_value()),
+                int(min_spin.get_value()),
+                0,
+            )
+            _set_time_async(int(dt.timestamp()))
+        except ValueError:
+            pass
+
+    def _on_cal_day_selected(_c: Gtk.Calendar) -> None:
+        y, m, d = cal.get_date()
+        selected_date["year"] = y
+        selected_date["month"] = m + 1
+        selected_date["day"] = d
+        try:
+            date_btn.set_label(datetime.date(y, m + 1, d).strftime("%B %d, %Y"))
+        except ValueError:
+            pass
+        if not ntp_switch.get_active():
+            _apply_manual_datetime()
+
+    cal.connect("day-selected-double-click", lambda _c: cal_popover.popdown())
+    cal.connect("day-selected", _on_cal_day_selected)
+    apply_time_btn.connect("clicked", lambda _b: _apply_manual_datetime())
+
+    def _sync_manual_sensitivity() -> None:
+        manual = not ntp_switch.get_active() and timedate_proxy is not None
+        date_row.set_sensitive(manual)
+        time_row.set_sensitive(manual)
+
+    def _on_ntp_toggled(sw: Gtk.Switch, _pspec) -> None:
+        if updating_ntp["flag"]:
+            return
+        _set_ntp_async(sw.get_active())
+        _sync_manual_sensitivity()
+
+    ntp_switch.connect("notify::active", _on_ntp_toggled)
+    _sync_manual_sensitivity()
+
+    if timedate_proxy is not None:
+        def _on_timedate_props(_proxy, changed_props, _invalidated) -> None:
+            unpacked = changed_props.unpack()
+            if "Timezone" in unpacked:
+                _sync_tz_ui(unpacked["Timezone"])
+            if "NTP" in unpacked:
+                updating_ntp["flag"] = True
+                ntp_switch.set_active(bool(unpacked["NTP"]))
+                updating_ntp["flag"] = False
+                _sync_manual_sensitivity()
+
+        timedate_proxy.connect("g-properties-changed", _on_timedate_props)
+
+    page.add_group(dt_group)
+
+    # --- Format section ---
+    fmt_group = SettingsGroup("Format")
+    use_24h_row = SwitchRow(
+        "Use 24-Hour Clock",
+        subtitle="Display time in 24-hour format instead of AM/PM",
+        settings=iface,
+        key="clock-use-24h",
+    )
+    fmt_group.add_row(use_24h_row)
+
+    # Keep org.gnome.desktop.interface clock-format in sync just like cs_calendar.py
+    if iface is not None and gnome_iface is not None:
+        def _sync_gnome_24h(*_a) -> None:
+            gnome_iface.set_string("clock-format", "24h" if iface.get_boolean("clock-use-24h") else "12h")
+
+        iface.connect("changed::clock-use-24h", _sync_gnome_24h)
+
+    fmt_group.add_row(
         SwitchRow(
-            "Show Date",
-            subtitle="Include the date alongside the time",
+            "Display the Date",
+            subtitle="Include the date alongside the time in the panel",
             settings=iface,
             key="clock-show-date",
         )
     )
-    group.add_row(
+    fmt_group.add_row(
         SwitchRow(
-            "Show Seconds",
-            subtitle="Display seconds in the panel clock",
+            "Display Seconds",
+            subtitle="Show seconds in the panel clock",
             settings=iface,
             key="clock-show-seconds",
         )
     )
-    page.add_group(group)
+
+    # First day of week (int GSettings key: 7=Locale default, 0=Sunday, 1=Monday)
+    fdow_combo = Gtk.ComboBoxText()
+    for val, lbl in [("7", "Use locale default"), ("0", "Sunday"), ("1", "Monday")]:
+        fdow_combo.append(val, lbl)
+    if iface is not None:
+        fdow_combo.set_active_id(str(iface.get_int("first-day-of-week")))
+        updating_fdow = {"flag": False}
+
+        def _on_fdow_changed(cb: Gtk.ComboBoxText) -> None:
+            if updating_fdow["flag"]:
+                return
+            v = cb.get_active_id()
+            if v is not None:
+                iface.set_int("first-day-of-week", int(v))
+
+        def _on_fdow_external(s, k) -> None:
+            updating_fdow["flag"] = True
+            fdow_combo.set_active_id(str(s.get_int(k)))
+            updating_fdow["flag"] = False
+
+        fdow_combo.connect("changed", _on_fdow_changed)
+        iface.connect("changed::first-day-of-week", _on_fdow_external)
+    else:
+        fdow_combo.set_sensitive(False)
+
+    fmt_group.add_row(
+        _make_combo_row(
+            "First Day of Week",
+            "Choose which day starts the week in the calendar",
+            fdow_combo,
+        )
+    )
+    page.add_group(fmt_group)
     return page
+
+
+def build_accessibility_page() -> SettingsPage:
+    page = SettingsPage(
+        "Accessibility",
+        "Configure visual aids, desktop zoom, on-screen keyboard, typing assistance, and pointer options.",
+    )
+    iface = safe_settings("org.cinnamon.desktop.interface")
+    wm = safe_settings("org.cinnamon.desktop.wm.preferences")
+    a11y_apps = safe_settings("org.cinnamon.desktop.a11y.applications")
+    mag = safe_settings("org.cinnamon.desktop.a11y.magnifier")
+    a11y_kbd = safe_settings("org.cinnamon.desktop.a11y.keyboard")
+    a11y_mouse = safe_settings("org.cinnamon.desktop.a11y.mouse")
+    cinn_kbd = safe_settings("org.cinnamon.keyboard")
+
+    tabs_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    tabs_bar.set_halign(Gtk.Align.START)
+
+    sub_stack = Gtk.Stack()
+    sub_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    sub_stack.set_transition_duration(140)
+
+    def _bind_sensitivity(master_switch: Gtk.Switch, dep_rows: list[Gtk.Widget]) -> None:
+        def _sync(*_a) -> None:
+            on = master_switch.get_active()
+            for r in dep_rows:
+                r.set_sensitive(on)
+
+        master_switch.connect("notify::active", _sync)
+        _sync()
+
+    # --- 1. Visual tab ---
+    visual_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    aids_group = SettingsGroup("Visual Aids")
+    aids_group.add_row(
+        SwitchRow(
+            "High Contrast",
+            subtitle="Increase visual contrast across the interface",
+            settings=iface,
+            key="high-contrast",
+        )
+    )
+    aids_group.add_row(
+        ScaleRow(
+            "Text Scaling Factor",
+            subtitle="Scale interface fonts for easier reading",
+            min_val=0.75,
+            max_val=2.0,
+            step=0.05,
+            digits=2,
+            settings=iface,
+            key="text-scaling-factor",
+        )
+    )
+    aids_group.add_row(
+        SwitchRow(
+            "Screen Reader",
+            subtitle="Read on-screen text and UI elements aloud (Orca)",
+            settings=a11y_apps,
+            key="screen-reader-enabled",
+        )
+    )
+    visual_box.pack_start(aids_group, False, False, 0)
+
+    zoom_group = SettingsGroup("Desktop Zoom")
+    zoom_master = SwitchRow(
+        "Enable Zoom",
+        subtitle="Magnify the desktop screen",
+        settings=a11y_apps,
+        key="screen-magnifier-enabled",
+    )
+    zoom_group.add_row(zoom_master)
+    zoom_deps = [
+        SpinRow(
+            "Magnification",
+            subtitle="Zoom factor (1.0× to 15.0×)",
+            min_val=1.0,
+            max_val=15.0,
+            step=0.5,
+            digits=1,
+            settings=mag,
+            key="mag-factor",
+        ),
+        ComboRow(
+            "Mouse Wheel Modifier",
+            [
+                ("", "Disabled"),
+                ("<Alt>", "Alt"),
+                ("<Super>", "Super"),
+                ("<Control>", "Ctrl"),
+            ],
+            subtitle="Hold this key while scrolling to zoom in or out",
+            settings=wm,
+            key="mouse-button-zoom-modifier",
+        ),
+        SwitchRow(
+            "Scroll at Screen Edges",
+            subtitle="Pan the zoomed view when the pointer reaches screen edges",
+            settings=mag,
+            key="scroll-at-edges",
+        ),
+        ComboRow(
+            "Mouse Tracking Mode",
+            [
+                ("centered", "Centered"),
+                ("proportional", "Proportional"),
+                ("push", "Push"),
+                ("none", "None"),
+            ],
+            settings=mag,
+            key="mouse-tracking",
+        ),
+        SwitchRow(
+            "Lens Mode",
+            subtitle="Show zoom in a floating lens around the pointer",
+            settings=mag,
+            key="lens-mode",
+        ),
+        ComboRow(
+            "Lens Shape",
+            [
+                ("horizontal", "Horizontal"),
+                ("vertical", "Vertical"),
+                ("both", "Square"),
+            ],
+            settings=mag,
+            key="lens-shape",
+        ),
+        ComboRow(
+            "Screen Position",
+            [
+                ("full-screen", "Full Screen"),
+                ("top-half", "Top Half"),
+                ("bottom-half", "Bottom Half"),
+                ("left-half", "Left Half"),
+                ("right-half", "Right Half"),
+            ],
+            settings=mag,
+            key="screen-position",
+        ),
+    ]
+    for r in zoom_deps:
+        zoom_group.add_row(r)
+    _bind_sensitivity(zoom_master.switch, zoom_deps)
+    visual_box.pack_start(zoom_group, False, False, 0)
+
+    # --- 2. Keyboard tab ---
+    kbd_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    vkbd_group = SettingsGroup("Virtual Keyboard")
+    vkbd_master = SwitchRow(
+        "Enable On-Screen Keyboard",
+        subtitle="Show a virtual keyboard for typing with a pointer or touchscreen",
+        settings=a11y_apps,
+        key="screen-keyboard-enabled",
+    )
+    vkbd_group.add_row(vkbd_master)
+    vkbd_deps = [
+        ComboRow(
+            "Keyboard Position",
+            [("top", "Top"), ("bottom", "Bottom")],
+            settings=cinn_kbd,
+            key="keyboard-position",
+        ),
+        ComboRow(
+            "Activation Mode",
+            [("accessible", "Accessible"), ("on-demand", "On Demand")],
+            settings=cinn_kbd,
+            key="activation-mode",
+        ),
+    ]
+    for r in vkbd_deps:
+        vkbd_group.add_row(r)
+    _bind_sensitivity(vkbd_master.switch, vkbd_deps)
+    kbd_box.pack_start(vkbd_group, False, False, 0)
+
+    ind_group = SettingsGroup("Keyboard Indicators")
+    ind_group.add_row(
+        SwitchRow(
+            "Visual Indicator for Caps and Num Lock",
+            subtitle="Show an on-screen pop-up when Caps Lock or Num Lock changes",
+            settings=a11y_kbd,
+            key="togglekeys-enable-osd",
+        )
+    )
+    ind_group.add_row(
+        SwitchRow(
+            "Audio Indicator for Caps and Num Lock",
+            subtitle="Play a sound when Caps Lock or Num Lock is toggled",
+            settings=a11y_kbd,
+            key="togglekeys-enable-beep",
+        )
+    )
+    kbd_box.pack_start(ind_group, False, False, 0)
+
+    fb_group = SettingsGroup("Event Feedback")
+    vis_bell = SwitchRow(
+        "Enable Visual Alerts",
+        subtitle="Flash the screen or window when an alert sound occurs",
+        settings=wm,
+        key="visual-bell",
+    )
+    vis_bell_type = ComboRow(
+        "Visual Style",
+        [
+            ("fullscreen-flash", "Flash Entire Screen"),
+            ("frame-flash", "Flash Active Window"),
+        ],
+        settings=wm,
+        key="visual-bell-type",
+    )
+    fb_group.add_row(vis_bell)
+    fb_group.add_row(vis_bell_type)
+    _bind_sensitivity(vis_bell.switch, [vis_bell_type])
+    fb_group.add_row(
+        SwitchRow(
+            "Enable Audio Alerts",
+            subtitle="Play system alert sounds",
+            settings=wm,
+            key="audible-bell",
+        )
+    )
+    kbd_box.pack_start(fb_group, False, False, 0)
+
+    # --- 3. Typing Assistance tab ---
+    typing_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    sticky_group = SettingsGroup("Sticky Keys")
+    sticky_master = SwitchRow(
+        "Enable Sticky Keys",
+        subtitle="Treat a sequence of modifier keys as a key combination",
+        settings=a11y_kbd,
+        key="stickykeys-enable",
+    )
+    sticky_deps = [
+        SwitchRow(
+            "Disable When Two Modifiers Are Pressed Together",
+            settings=a11y_kbd,
+            key="stickykeys-two-key-off",
+        ),
+        SwitchRow(
+            "Alert When a Modifier Key Is Pressed",
+            settings=a11y_kbd,
+            key="stickykeys-modifier-beep",
+        ),
+    ]
+    sticky_group.add_row(sticky_master)
+    for r in sticky_deps:
+        sticky_group.add_row(r)
+    _bind_sensitivity(sticky_master.switch, sticky_deps)
+    typing_box.pack_start(sticky_group, False, False, 0)
+
+    slow_group = SettingsGroup("Slow Keys")
+    slow_master = SwitchRow(
+        "Enable Slow Keys",
+        subtitle="Put a delay between when a key is pressed and when it is accepted",
+        settings=a11y_kbd,
+        key="slowkeys-enable",
+    )
+    slow_deps = [
+        SwitchRow("Alert When a Key Is Pressed", settings=a11y_kbd, key="slowkeys-beep-press"),
+        SwitchRow("Alert When a Key Is Accepted", settings=a11y_kbd, key="slowkeys-beep-accept"),
+        SwitchRow("Alert When a Key Is Rejected", settings=a11y_kbd, key="slowkeys-beep-reject"),
+        SpinRow(
+            "Acceptance Delay (ms)",
+            min_val=0,
+            max_val=500,
+            step=25,
+            settings=a11y_kbd,
+            key="slowkeys-delay",
+        ),
+    ]
+    slow_group.add_row(slow_master)
+    for r in slow_deps:
+        slow_group.add_row(r)
+    _bind_sensitivity(slow_master.switch, slow_deps)
+    typing_box.pack_start(slow_group, False, False, 0)
+
+    bounce_group = SettingsGroup("Bounce Keys")
+    bounce_master = SwitchRow(
+        "Enable Bounce Keys",
+        subtitle="Ignore fast duplicate keypresses",
+        settings=a11y_kbd,
+        key="bouncekeys-enable",
+    )
+    bounce_deps = [
+        SwitchRow("Alert When a Key Is Rejected", settings=a11y_kbd, key="bouncekeys-beep-reject"),
+        SpinRow(
+            "Acceptance Delay (ms)",
+            min_val=0,
+            max_val=900,
+            step=25,
+            settings=a11y_kbd,
+            key="bouncekeys-delay",
+        ),
+    ]
+    bounce_group.add_row(bounce_master)
+    for r in bounce_deps:
+        bounce_group.add_row(r)
+    _bind_sensitivity(bounce_master.switch, bounce_deps)
+    typing_box.pack_start(bounce_group, False, False, 0)
+
+    # --- 4. Mouse tab ---
+    mouse_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    mkeys_group = SettingsGroup("Mouse Keys")
+    mkeys_master = SwitchRow(
+        "Control Pointer Using the Keypad",
+        subtitle="Move the mouse pointer with the numeric keypad",
+        settings=a11y_kbd,
+        key="mousekeys-enable",
+    )
+    mkeys_deps = [
+        SpinRow("Initial Delay (ms)", min_val=10, max_val=2000, step=50, settings=a11y_kbd, key="mousekeys-init-delay"),
+        SpinRow("Acceleration Time (ms)", min_val=10, max_val=2000, step=50, settings=a11y_kbd, key="mousekeys-accel-time"),
+        SpinRow("Maximum Speed", min_val=1, max_val=500, step=10, settings=a11y_kbd, key="mousekeys-max-speed"),
+    ]
+    mkeys_group.add_row(mkeys_master)
+    for r in mkeys_deps:
+        mkeys_group.add_row(r)
+    _bind_sensitivity(mkeys_master.switch, mkeys_deps)
+    mouse_box.pack_start(mkeys_group, False, False, 0)
+
+    sec_group = SettingsGroup("Simulated Secondary Click")
+    sec_master = SwitchRow(
+        "Trigger Secondary Click by Holding Primary Button",
+        subtitle="Press and hold the left mouse button to right-click",
+        settings=a11y_mouse,
+        key="secondary-click-enabled",
+    )
+    sec_delay = ScaleRow(
+        "Acceptance Delay (seconds)",
+        min_val=0.5,
+        max_val=3.0,
+        step=0.1,
+        digits=1,
+        settings=a11y_mouse,
+        key="secondary-click-time",
+    )
+    sec_group.add_row(sec_master)
+    sec_group.add_row(sec_delay)
+    _bind_sensitivity(sec_master.switch, [sec_delay])
+    mouse_box.pack_start(sec_group, False, False, 0)
+
+    dwell_group = SettingsGroup("Hover Click")
+    dwell_master = SwitchRow(
+        "Trigger Click When Pointer Hovers",
+        subtitle="Automatically click when the pointer stops moving",
+        settings=a11y_mouse,
+        key="dwell-click-enabled",
+    )
+    dwell_deps = [
+        ScaleRow("Delay (seconds)", min_val=0.2, max_val=3.0, step=0.1, digits=1, settings=a11y_mouse, key="dwell-time"),
+        SpinRow("Motion Threshold (px)", min_val=0, max_val=30, step=1, settings=a11y_mouse, key="dwell-threshold"),
+    ]
+    dwell_group.add_row(dwell_master)
+    for r in dwell_deps:
+        dwell_group.add_row(r)
+    _bind_sensitivity(dwell_master.switch, dwell_deps)
+    mouse_box.pack_start(dwell_group, False, False, 0)
+
+    # Wire tabs
+    tab_defs = [
+        ("visual", "Visual", visual_box),
+        ("keyboard", "Keyboard", kbd_box),
+        ("typing", "Typing Assistance", typing_box),
+        ("mouse", "Mouse", mouse_box),
+    ]
+    first_tab_btn: Gtk.RadioButton | None = None
+    for tid, tlabel, twidget in tab_defs:
+        sub_stack.add_named(twidget, tid)
+        tbtn = Gtk.RadioButton.new_with_label_from_widget(first_tab_btn, tlabel)
+        tbtn.set_mode(False)
+        tbtn.get_style_context().add_class("family-pill-btn")
+        if first_tab_btn is None:
+            first_tab_btn = tbtn
+            tbtn.set_active(True)
+        tbtn.connect(
+            "toggled",
+            lambda b, name=tid: sub_stack.set_visible_child_name(name) if b.get_active() else None,
+        )
+        tabs_bar.pack_start(tbtn, False, False, 0)
+
+    page.add_group(tabs_bar)
+    page.add_group(sub_stack)
+    return page
+
+
+def build_preferences_page() -> Gtk.Stack:
+    pref_stack = Gtk.Stack()
+    pref_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+    pref_stack.set_transition_duration(180)
+
+    page = SettingsPage(
+        "Preferences",
+        "Configure desktop behavior, panel, notifications, gestures, and startup apps.",
+    )
+    nemo_desktop = safe_settings("org.nemo.desktop")
+    muffin = safe_settings("org.cinnamon.muffin")
+    session_mgr = safe_settings("org.cinnamon.SessionManager")
+    launcher = safe_settings("org.cinnamon.launcher")
+
+    def _bind_sensitivity(master_switch: Gtk.Switch, dep_rows: list[Gtk.Widget]) -> None:
+        def _sync(*_a) -> None:
+            on = master_switch.get_active()
+            for r in dep_rows:
+                r.set_sensitive(on)
+
+        master_switch.connect("notify::active", _sync)
+        _sync()
+
+    # --- 1. Desktop tab ---
+    desktop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    layout_group = SettingsGroup("Desktop Layout")
+    layout_group.add_row(
+        ComboRow(
+            "Monitor Layout",
+            [
+                ("false::false", "No desktop icons"),
+                ("true::false", "Show desktop icons on primary monitor only"),
+                ("false::true", "Show desktop icons on non-primary monitor(s) only"),
+                ("true::true", "Show desktop icons on all monitors"),
+            ],
+            subtitle="Choose which monitors display desktop icons",
+            settings=nemo_desktop,
+            key="desktop-layout",
+        )
+    )
+    layout_group.add_row(
+        SwitchRow(
+            "Show Icons from Missing Monitors",
+            subtitle="Display orphaned desktop icons when a secondary monitor is disconnected",
+            settings=nemo_desktop,
+            key="show-orphaned-desktop-icons",
+        )
+    )
+    desktop_box.pack_start(layout_group, False, False, 0)
+
+    icons_group = SettingsGroup("Desktop Icons")
+    icons_group.add_row(
+        SwitchRow(
+            "Computer",
+            subtitle="Show the Computer icon on the desktop",
+            settings=nemo_desktop,
+            key="computer-icon-visible",
+        )
+    )
+    icons_group.add_row(
+        SwitchRow(
+            "Home",
+            subtitle="Show your Home folder on the desktop",
+            settings=nemo_desktop,
+            key="home-icon-visible",
+        )
+    )
+    icons_group.add_row(
+        SwitchRow(
+            "Trash",
+            subtitle="Show the Trash icon on the desktop",
+            settings=nemo_desktop,
+            key="trash-icon-visible",
+        )
+    )
+    icons_group.add_row(
+        SwitchRow(
+            "Mounted Volumes",
+            subtitle="Show connected drives and removable media on the desktop",
+            settings=nemo_desktop,
+            key="volumes-visible",
+        )
+    )
+    icons_group.add_row(
+        SwitchRow(
+            "Network",
+            subtitle="Show the Network icon on the desktop",
+            settings=nemo_desktop,
+            key="network-icon-visible",
+        )
+    )
+    desktop_box.pack_start(icons_group, False, False, 0)
+
+    # --- 2. General tab ---
+    general_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    comp_group = SettingsGroup("Compositor Options")
+    comp_group.add_row(
+        SwitchRow(
+            "Disable Compositing for Full-Screen Windows",
+            subtitle="Bypass the compositor for fullscreen apps and games to reduce latency",
+            settings=muffin,
+            key="unredirect-fullscreen-windows",
+        )
+    )
+    general_box.pack_start(comp_group, False, False, 0)
+
+    misc_group = SettingsGroup("Miscellaneous Options")
+    quit_timer_row = SwitchRow(
+        "Enable Timer When Logging Out or Shutting Down",
+        subtitle="Automatically complete logout or shutdown after a countdown",
+        settings=session_mgr,
+        key="quit-delay-toggle",
+    )
+    quit_delay_row = SpinRow(
+        "Timer Delay (seconds)",
+        subtitle="Seconds to wait before automatically logging out or shutting down",
+        min_val=0,
+        max_val=36000,
+        step=5,
+        settings=session_mgr,
+        key="quit-time-delay",
+    )
+    misc_group.add_row(quit_timer_row)
+    misc_group.add_row(quit_delay_row)
+    _bind_sensitivity(quit_timer_row.switch, [quit_delay_row])
+    general_box.pack_start(misc_group, False, False, 0)
+
+    mem_group = SettingsGroup("Memory Limit")
+    mem_master = SwitchRow(
+        "Restart Cinnamon When It Uses Too Much Memory",
+        subtitle="Automatically restart the Cinnamon shell if RAM usage exceeds the limit",
+        settings=launcher,
+        key="memory-limit-enabled",
+    )
+    mem_deps = [
+        SpinRow(
+            "Memory Limit (MB)",
+            subtitle="Maximum memory before restarting Cinnamon",
+            min_val=1024,
+            max_val=36000,
+            step=100,
+            settings=launcher,
+            key="memory-limit",
+        ),
+        SpinRow(
+            "Check Frequency (seconds)",
+            subtitle="How often to check Cinnamon's memory usage",
+            min_val=1,
+            max_val=86400,
+            step=60,
+            settings=launcher,
+            key="check-frequency",
+        ),
+    ]
+    mem_group.add_row(mem_master)
+    for r in mem_deps:
+        mem_group.add_row(r)
+    _bind_sensitivity(mem_master.switch, mem_deps)
+    general_box.pack_start(mem_group, False, False, 0)
+
+    # --- 3. Gestures tab ---
+    gestures = safe_settings("org.cinnamon.gestures")
+    gestures_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    GESTURE_ACTIONS = [
+        ("", "Disabled", False),
+        ("WORKSPACE_NEXT", "Switch to right workspace", True),
+        ("WORKSPACE_PREVIOUS", "Switch to left workspace", True),
+        ("TOGGLE_EXPO", "(Expo) Show workspace selector", True),
+        ("TOGGLE_OVERVIEW", "(Scale) Show window selector", True),
+        ("SWITCH_WINDOWS", "Switch windows", True),
+        ("MINIMIZE", "Minimize window", True),
+        ("MAXIMIZE", "Maximize window", True),
+        ("CLOSE", "Close window", False),
+        ("WINDOW_WORKSPACE_NEXT", "Move window to right workspace", False),
+        ("WINDOW_WORKSPACE_PREVIOUS", "Move window to left workspace", False),
+        ("FULLSCREEN", "Make window fullscreen", False),
+        ("UNFULLSCREEN", "Exit window fullscreen", False),
+        ("PUSH_TILE_UP", "Push tile up", True),
+        ("PUSH_TILE_DOWN", "Push tile down", True),
+        ("PUSH_TILE_LEFT", "Push tile left", True),
+        ("PUSH_TILE_RIGHT", "Push tile right", True),
+        ("TOGGLE_DESKTOP", "Show desktop", False),
+        ("VOLUME_UP", "Volume up", False),
+        ("VOLUME_DOWN", "Volume down", False),
+        ("TOGGLE_MUTE", "Volume mute", False),
+        ("MEDIA_PLAY_PAUSE", "Toggle Play / Pause", False),
+        ("MEDIA_NEXT", "Next track", False),
+        ("MEDIA_PREVIOUS", "Previous track", False),
+        ("ZOOM_IN", "Zoom desktop in", False),
+        ("ZOOM_OUT", "Zoom desktop out", False),
+        ("EXEC", "Run a command", False),
+    ]
+    _allow_follow = {aid for aid, _lbl, can_follow in GESTURE_ACTIONS if can_follow}
+
+    def _parse_gesture_action(raw: str) -> str:
+        if not raw:
+            return ""
+        return raw.split(":", 1)[0]
+
+    def _format_gesture_value(action_id: str, is_tap: bool = False) -> str:
+        if not action_id:
+            return ""
+        if action_id in ("ZOOM_IN", "ZOOM_OUT"):
+            return f"{action_id}:50:end"
+        phase = "follow" if (not is_tap and action_id in _allow_follow) else "end"
+        return f"{action_id}::{phase}"
+
+    def _make_gesture_row(title: str, key: str, is_tap: bool = False) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.set_activatable(False)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        hbox.set_valign(Gtk.Align.CENTER)
+        lbl = Gtk.Label(label=title)
+        lbl.set_xalign(0)
+        lbl.get_style_context().add_class("row-title")
+        hbox.pack_start(lbl, True, True, 0)
+
+        combo = Gtk.ComboBoxText()
+        for aid, albl, _cf in GESTURE_ACTIONS:
+            if is_tap and aid in ("VOLUME_UP", "VOLUME_DOWN", "ZOOM_IN", "ZOOM_OUT"):
+                continue
+            combo.append(aid, albl)
+        combo.set_valign(Gtk.Align.CENTER)
+
+        if gestures is not None:
+            cur_action = _parse_gesture_action(gestures.get_string(key))
+            combo.set_active_id(cur_action)
+            updating = {"flag": False}
+
+            def _on_changed(cb: Gtk.ComboBoxText) -> None:
+                if updating["flag"]:
+                    return
+                aid = cb.get_active_id()
+                if aid is not None:
+                    gestures.set_string(key, _format_gesture_value(aid, is_tap=is_tap))
+
+            def _on_external(s, k) -> None:
+                updating["flag"] = True
+                combo.set_active_id(_parse_gesture_action(s.get_string(k)))
+                updating["flag"] = False
+
+            combo.connect("changed", _on_changed)
+            gestures.connect(f"changed::{key}", _on_external)
+        else:
+            combo.set_sensitive(False)
+
+        hbox.pack_end(combo, False, False, 0)
+        row.add(hbox)
+        return row
+
+    gest_gen_group = SettingsGroup("Gestures")
+    gest_master = SwitchRow(
+        "Enable Gestures",
+        subtitle="Enable touchpad and touchscreen multi-finger gestures",
+        settings=gestures,
+        key="enabled",
+    )
+    gest_swipe_thresh = SpinRow(
+        "Swipe Activation Threshold (%)",
+        subtitle="Distance required to trigger a swipe gesture",
+        min_val=20,
+        max_val=100,
+        step=5,
+        settings=gestures,
+        key="swipe-percent-threshold",
+    )
+    gest_pinch_thresh = SpinRow(
+        "Pinch Activation Threshold (%)",
+        subtitle="Distance required to trigger a pinch gesture",
+        min_val=20,
+        max_val=100,
+        step=5,
+        settings=gestures,
+        key="pinch-percent-threshold",
+    )
+    gest_gen_group.add_row(gest_master)
+    gest_gen_group.add_row(gest_swipe_thresh)
+    gest_gen_group.add_row(gest_pinch_thresh)
+    gestures_box.pack_start(gest_gen_group, False, False, 0)
+
+    gest_dep_widgets: list[Gtk.Widget] = [gest_swipe_thresh, gest_pinch_thresh]
+
+    # Sub-tabs for Swipe / Pinch / Tap
+    gest_sub_tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    gest_sub_tabs.set_halign(Gtk.Align.START)
+    gest_sub_stack = Gtk.Stack()
+    gest_sub_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    gest_sub_stack.set_transition_duration(120)
+
+    # Swipe gestures (3, 4, 5 fingers)
+    swipe_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+    for fingers in (3, 4, 5):
+        grp = SettingsGroup(f"Swipe with {fingers} Fingers")
+        for direction, label in [("left", "Left"), ("right", "Right"), ("up", "Up"), ("down", "Down")]:
+            grp.add_row(_make_gesture_row(f"Swipe {label}", f"swipe-{direction}-{fingers}"))
+        swipe_box.pack_start(grp, False, False, 0)
+
+    # Pinch gestures (2, 3, 4, 5 fingers)
+    pinch_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+    for fingers in (2, 3, 4, 5):
+        grp = SettingsGroup(f"Pinch with {fingers} Fingers")
+        grp.add_row(_make_gesture_row("Pinch In", f"pinch-in-{fingers}"))
+        grp.add_row(_make_gesture_row("Pinch Out", f"pinch-out-{fingers}"))
+        pinch_box.pack_start(grp, False, False, 0)
+
+    # Tap gestures (2, 3, 4, 5 fingers)
+    tap_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+    tap_grp = SettingsGroup("Touchscreen Taps")
+    for fingers in (2, 3, 4, 5):
+        tap_grp.add_row(_make_gesture_row(f"Tap with {fingers} Fingers", f"tap-{fingers}", is_tap=True))
+    tap_box.pack_start(tap_grp, False, False, 0)
+
+    first_gest_tab: Gtk.RadioButton | None = None
+    for gid, glabel, gwidget in [
+        ("swipe", "Swipe", swipe_box),
+        ("pinch", "Pinch", pinch_box),
+        ("tap", "Tap", tap_box),
+    ]:
+        gest_sub_stack.add_named(gwidget, gid)
+        gbtn = Gtk.RadioButton.new_with_label_from_widget(first_gest_tab, glabel)
+        gbtn.set_mode(False)
+        gbtn.get_style_context().add_class("family-pill-btn")
+        if first_gest_tab is None:
+            first_gest_tab = gbtn
+            gbtn.set_active(True)
+        gbtn.connect(
+            "toggled",
+            lambda b, name=gid: gest_sub_stack.set_visible_child_name(name) if b.get_active() else None,
+        )
+        gest_sub_tabs.pack_start(gbtn, False, False, 0)
+
+    gest_dep_widgets.extend([gest_sub_tabs, gest_sub_stack])
+    _bind_sensitivity(gest_master.switch, gest_dep_widgets)
+    gestures_box.pack_start(gest_sub_tabs, False, False, 0)
+    gestures_box.pack_start(gest_sub_stack, False, False, 0)
+
+    # --- 4. Language & Input tab ---
+    lang_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    iface_lang = safe_settings("org.cinnamon.desktop.interface")
+
+    def _launch_cmd(cmd: list[str]) -> None:
+        try:
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            pass
+
+    def _read_locale_summary() -> str:
+        vals: dict[str, str] = {}
+        locale_file = Path("/etc/default/locale")
+        if locale_file.is_file():
+            try:
+                for line in locale_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if "=" in line and not line.startswith("#"):
+                        k, v = line.split("=", 1)
+                        vals[k.strip()] = v.strip().strip('"').strip("'")
+            except OSError:
+                pass
+        lang = vals.get("LANG", "System default")
+        region = vals.get("LC_TIME") or vals.get("LC_NUMERIC") or lang
+        return f"Language: {lang}  •  Region: {region}"
+
+    lang_group = SettingsGroup("Languages")
+    lang_group.add_row(
+        ActionRow(
+            "Language & Region",
+            "Open",
+            lambda: _launch_cmd(["mintlocale"]),
+            subtitle=_read_locale_summary(),
+        )
+    )
+    lang_box.pack_start(lang_group, False, False, 0)
+
+    im_group = SettingsGroup("Input Method")
+    im_group.add_row(
+        ActionRow(
+            "Input Method Manager",
+            "Open",
+            lambda: _launch_cmd(["mintlocale-im"]),
+            subtitle="Configure Fcitx, IBus, or other input frameworks for non-Latin scripts",
+        )
+    )
+    im_group.add_row(
+        SwitchRow(
+            "Show Input Method Menu",
+            subtitle="Show the Input Methods submenu in text entry context menus",
+            settings=iface_lang,
+            key="show-input-method-menu",
+        )
+    )
+    im_group.add_row(
+        SwitchRow(
+            "Show Unicode Control Characters Menu",
+            subtitle="Show the Insert Unicode Control Character submenu in text entries",
+            settings=iface_lang,
+            key="show-unicode-menu",
+        )
+    )
+    lang_box.pack_start(im_group, False, False, 0)
+
+    # --- 5. Notifications tab ---
+    notif = safe_settings("org.cinnamon.desktop.notifications")
+    notif_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    notif_group = SettingsGroup("Display & Behavior")
+    notif_group.add_row(
+        SwitchRow(
+            "Show Notifications",
+            subtitle="Allow applications and the system to show pop-up alerts",
+            settings=notif,
+            key="display-notifications",
+        )
+    )
+    notif_group.add_row(
+        SwitchRow(
+            "Show at Bottom of Screen",
+            subtitle="Display notification banners near the bottom edge",
+            settings=notif,
+            key="bottom-notifications",
+        )
+    )
+    notif_group.add_row(
+        SwitchRow(
+            "Show During Fullscreen",
+            subtitle="Allow notifications to appear over fullscreen apps",
+            settings=notif,
+            key="fullscreen-notifications",
+        )
+    )
+    notif_group.add_row(
+        SwitchRow(
+            "Fade on Mouseover",
+            subtitle="Make notifications semi-transparent when hovering over them",
+            settings=notif,
+            key="fade-on-mouseover",
+        )
+    )
+    notif_group.add_row(
+        SpinRow(
+            "Notification Duration (seconds)",
+            subtitle="How long banners remain visible before dismissing",
+            min_val=1,
+            max_val=30,
+            step=1,
+            settings=notif,
+            key="notification-duration",
+        )
+    )
+    notif_box.pack_start(notif_group, False, False, 0)
+
+    # --- 6. Panel tab (org.cinnamon) ---
+    cinn_panel = safe_settings("org.cinnamon")
+    panel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    def _get_panel_val(key: str, panel_id: str, default: str) -> str:
+        if cinn_panel is None:
+            return default
+        for item in cinn_panel.get_strv(key):
+            if ":" in item:
+                pid, val = item.split(":", 1)
+                if pid == panel_id:
+                    return val
+        return default
+
+    def _set_panel_val(key: str, panel_id: str, new_val: str) -> None:
+        if cinn_panel is None:
+            return
+        items = list(cinn_panel.get_strv(key))
+        updated = False
+        for i, item in enumerate(items):
+            if ":" in item and item.split(":", 1)[0] == panel_id:
+                items[i] = f"{panel_id}:{new_val}"
+                updated = True
+                break
+        if not updated:
+            items.append(f"{panel_id}:{new_val}")
+        cinn_panel.set_strv(key, items)
+
+    panel_global = SettingsGroup("Panel Options")
+    panel_global.add_row(
+        SwitchRow(
+            "Panel Edit Mode",
+            subtitle="Allow dragging and rearranging applets directly on the panel",
+            settings=cinn_panel,
+            key="panel-edit-mode",
+        )
+    )
+    panel_global.add_row(
+        SwitchRow(
+            "Allow Pointer Through Panel Edges",
+            subtitle="Remove mouse barrier along edges of adjacent panels on multi-monitor setups",
+            settings=cinn_panel,
+            key="no-adjacent-panel-barriers",
+        )
+    )
+    panel_global.add_row(
+        ActionRow(
+            "Add or Remove Panels",
+            "Manage Panels",
+            lambda: _launch_cinnamon_module("panel"),
+            subtitle="Create, move, or delete panels across monitors",
+        )
+    )
+    panel_box.pack_start(panel_global, False, False, 0)
+
+    enabled_panels = list(cinn_panel.get_strv("panels-enabled")) if cinn_panel is not None else []
+    for p_entry in enabled_panels:
+        parts = p_entry.split(":")
+        if len(parts) < 3:
+            continue
+        pid, mon_idx, pos = parts[0], parts[1], parts[2]
+        p_grp = SettingsGroup(f"Panel {pid} ({pos.capitalize()}, Monitor {int(mon_idx) + 1})")
+
+        # Auto-hide combo
+        ah_combo = Gtk.ComboBoxText()
+        for aval, albl in [
+            ("false", "Always show panel"),
+            ("true", "Auto-hide panel"),
+            ("intel", "Intelligently hide panel"),
+        ]:
+            ah_combo.append(aval, albl)
+        ah_combo.set_active_id(_get_panel_val("panels-autohide", pid, "false"))
+        ah_combo.connect(
+            "changed",
+            lambda cb, p=pid: _set_panel_val("panels-autohide", p, cb.get_active_id() or "false"),
+        )
+        ah_row = Gtk.ListBoxRow()
+        ah_row.set_activatable(False)
+        ahh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        ahl = Gtk.Label(label="Auto-Hide Panel")
+        ahl.set_xalign(0)
+        ahl.get_style_context().add_class("row-title")
+        ahh.pack_start(ahl, True, True, 0)
+        ah_combo.set_valign(Gtk.Align.CENTER)
+        ahh.pack_end(ah_combo, False, False, 0)
+        ah_row.add(ahh)
+        p_grp.add_row(ah_row)
+
+        # Panel height spinner
+        try:
+            cur_h = int(_get_panel_val("panels-height", pid, "40"))
+        except ValueError:
+            cur_h = 40
+        h_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=cur_h, lower=20, upper=60, step_increment=2),
+            digits=0,
+        )
+        h_spin.connect(
+            "value-changed",
+            lambda sp, p=pid: _set_panel_val("panels-height", p, str(int(sp.get_value()))),
+        )
+        h_row = Gtk.ListBoxRow()
+        h_row.set_activatable(False)
+        hh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        hl = Gtk.Label(label="Panel Height (px)")
+        hl.set_xalign(0)
+        hl.get_style_context().add_class("row-title")
+        hh.pack_start(hl, True, True, 0)
+        h_spin.set_valign(Gtk.Align.CENTER)
+        hh.pack_end(h_spin, False, False, 0)
+        h_row.add(hh)
+        p_grp.add_row(h_row)
+
+        # Show & Hide delay spinners
+        for d_title, d_key in [("Show Delay (ms)", "panels-show-delay"), ("Hide Delay (ms)", "panels-hide-delay")]:
+            try:
+                cur_d = int(_get_panel_val(d_key, pid, "0"))
+            except ValueError:
+                cur_d = 0
+            d_spin = Gtk.SpinButton(
+                adjustment=Gtk.Adjustment(value=cur_d, lower=0, upper=2000, step_increment=50),
+                digits=0,
+            )
+            d_spin.connect(
+                "value-changed",
+                lambda sp, p=pid, k=d_key: _set_panel_val(k, p, str(int(sp.get_value()))),
+            )
+            d_row = Gtk.ListBoxRow()
+            d_row.set_activatable(False)
+            dh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+            dl = Gtk.Label(label=d_title)
+            dl.set_xalign(0)
+            dl.get_style_context().add_class("row-title")
+            dh.pack_start(dl, True, True, 0)
+            d_spin.set_valign(Gtk.Align.CENTER)
+            dh.pack_end(d_spin, False, False, 0)
+            d_row.add(dh)
+            p_grp.add_row(d_row)
+
+        panel_box.pack_start(p_grp, False, False, 0)
+
+    # --- 7. Preferred Applications tab ---
+    pref_apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    apps_group = SettingsGroup("Default Applications")
+
+    def _make_app_chooser_row(title: str, subtitle: str, content_type: str) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.set_activatable(False)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tl = Gtk.Label(label=title)
+        tl.set_xalign(0)
+        tl.get_style_context().add_class("row-title")
+        sl = Gtk.Label(label=subtitle)
+        sl.set_xalign(0)
+        sl.get_style_context().add_class("row-subtitle")
+        tbox.pack_start(tl, False, False, 0)
+        tbox.pack_start(sl, False, False, 0)
+        hbox.pack_start(tbox, True, True, 0)
+
+        chooser = Gtk.AppChooserButton.new(content_type)
+        chooser.set_show_dialog_item(True)
+        chooser.set_valign(Gtk.Align.CENTER)
+
+        def _on_app_changed(btn: Gtk.AppChooserButton, ctype: str = content_type) -> None:
+            info = btn.get_app_info()
+            if info is not None:
+                try:
+                    info.set_as_default_for_type(ctype)
+                    if ctype == "x-scheme-handler/http":
+                        info.set_as_default_for_type("x-scheme-handler/https")
+                except Exception:
+                    pass
+
+        chooser.connect("changed", _on_app_changed)
+        hbox.pack_end(chooser, False, False, 0)
+        row.add(hbox)
+        return row
+
+    for app_title, app_sub, ctype in [
+        ("Web", "Default web browser", "x-scheme-handler/http"),
+        ("Mail", "Default email client", "x-scheme-handler/mailto"),
+        ("Plain Text", "Default text editor", "text/plain"),
+        ("Music", "Default audio player", "audio/x-vorbis+ogg"),
+        ("Video", "Default video player", "video/x-ogm+ogg"),
+        ("Photos", "Default image viewer", "image/jpeg"),
+        ("Documents", "Default PDF viewer", "application/pdf"),
+    ]:
+        apps_group.add_row(_make_app_chooser_row(app_title, app_sub, ctype))
+
+    pref_apps_box.pack_start(apps_group, False, False, 0)
+
+    # --- 8. Screensaver tab ---
+    ss = safe_settings("org.cinnamon.desktop.screensaver")
+    sess = safe_settings("org.cinnamon.desktop.session")
+    ss_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    ss_lock_group = SettingsGroup("Lock & Activation")
+
+    # Idle delay combo (uint32 seconds)
+    idle_combo = Gtk.ComboBoxText()
+    idle_opts = [
+        ("0", "Never"),
+        ("60", "1 minute"),
+        ("300", "5 minutes"),
+        ("600", "10 minutes"),
+        ("900", "15 minutes"),
+        ("1800", "30 minutes"),
+        ("3600", "1 hour"),
+    ]
+    for ival, ilbl in idle_opts:
+        idle_combo.append(ival, ilbl)
+    if sess is not None:
+        cur_idle = str(sess.get_uint("idle-delay"))
+        if cur_idle not in {v for v, _ in idle_opts}:
+            idle_combo.append(cur_idle, f"{cur_idle} seconds")
+        idle_combo.set_active_id(cur_idle)
+        idle_combo.connect(
+            "changed",
+            lambda cb: sess.set_uint("idle-delay", int(cb.get_active_id() or "0")),
+        )
+    else:
+        idle_combo.set_sensitive(False)
+
+    idle_row = Gtk.ListBoxRow()
+    idle_row.set_activatable(False)
+    ih = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    itbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    itl = Gtk.Label(label="Delay Before Starting Screensaver")
+    itl.set_xalign(0)
+    itl.get_style_context().add_class("row-title")
+    isl = Gtk.Label(label="Wait time of inactivity before activating the screensaver")
+    isl.set_xalign(0)
+    isl.get_style_context().add_class("row-subtitle")
+    itbox.pack_start(itl, False, False, 0)
+    itbox.pack_start(isl, False, False, 0)
+    ih.pack_start(itbox, True, True, 0)
+    idle_combo.set_valign(Gtk.Align.CENTER)
+    ih.pack_end(idle_combo, False, False, 0)
+    idle_row.add(ih)
+    ss_lock_group.add_row(idle_row)
+
+    ss_lock_master = SwitchRow(
+        "Lock Computer When Screensaver Starts",
+        subtitle="Require password to unlock after the screensaver activates",
+        settings=ss,
+        key="lock-enabled",
+    )
+    ss_lock_delay = SpinRow(
+        "Lock Delay (seconds)",
+        subtitle="Grace period after screensaver starts before locking",
+        min_val=0,
+        max_val=3600,
+        step=15,
+        settings=ss,
+        key="lock-delay",
+    )
+    ss_lock_group.add_row(ss_lock_master)
+    ss_lock_group.add_row(ss_lock_delay)
+    _bind_sensitivity(ss_lock_master.switch, [ss_lock_delay])
+    ss_box.pack_start(ss_lock_group, False, False, 0)
+
+    ss_disp_group = SettingsGroup("Display & Controls")
+    ss_disp_group.add_row(SwitchRow("Show Clock", settings=ss, key="show-clock"))
+    ss_disp_group.add_row(SwitchRow("Show Info Panel", settings=ss, key="show-info-panel"))
+    ss_disp_group.add_row(SwitchRow("Show Album Art", settings=ss, key="show-album-art"))
+    ss_disp_group.add_row(SwitchRow("Show Notifications", settings=ss, key="show-notifications"))
+    ss_disp_group.add_row(SwitchRow("Allow Media Control", settings=ss, key="allow-media-control"))
+    ss_disp_group.add_row(SwitchRow("Allow Keyboard Shortcuts", settings=ss, key="allow-keyboard-shortcuts"))
+    ss_disp_group.add_row(SwitchRow("Floating Widgets", settings=ss, key="floating-widgets"))
+    ss_disp_group.add_row(
+        SwitchRow(
+            "Show Away Message",
+            subtitle="Display a custom away message on the lock screen",
+            settings=ss,
+            key="status-message-enabled",
+        )
+    )
+    ss_box.pack_start(ss_disp_group, False, False, 0)
+
+    # --- 9. Startup Applications tab (~/.config/autostart) ---
+    startup_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    autostart_dir = Path(GLib.get_user_config_dir()) / "autostart"
+    startup_list_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+    def _rebuild_startup_list() -> None:
+        for child in startup_list_container.get_children():
+            startup_list_container.remove(child)
+
+        add_btn = Gtk.Button(label="+ Add…")
+        add_btn.get_style_context().add_class("pill-button")
+        add_btn.connect("clicked", lambda _b: _open_add_startup_dialog())
+
+        grp = SettingsGroup("Startup Applications", header_suffix=add_btn)
+        entries: list[Path] = []
+        if autostart_dir.is_dir():
+            entries = sorted(autostart_dir.glob("*.desktop"), key=lambda p: p.name.lower())
+
+        if not entries:
+            empty_row = Gtk.ListBoxRow()
+            empty_row.set_activatable(False)
+            el = Gtk.Label(label="No user startup applications configured in ~/.config/autostart.")
+            el.set_xalign(0)
+            el.get_style_context().add_class("row-subtitle")
+            empty_row.add(el)
+            grp.add_row(empty_row)
+        else:
+            for dfile in entries:
+                kf = GLib.KeyFile()
+                try:
+                    kf.load_from_file(str(dfile), GLib.KeyFileFlags.NONE)
+                except GLib.Error:
+                    continue
+                try:
+                    name = kf.get_string("Desktop Entry", "Name")
+                except GLib.Error:
+                    name = dfile.stem
+                try:
+                    comment = kf.get_string("Desktop Entry", "Comment")
+                except GLib.Error:
+                    try:
+                        comment = kf.get_string("Desktop Entry", "Exec")
+                    except GLib.Error:
+                        comment = ""
+                enabled = True
+                try:
+                    enabled = kf.get_boolean("Desktop Entry", "X-GNOME-Autostart-enabled")
+                except GLib.Error:
+                    pass
+
+                row = Gtk.ListBoxRow()
+                row.set_activatable(False)
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                tl = Gtk.Label(label=name)
+                tl.set_xalign(0)
+                tl.get_style_context().add_class("row-title")
+                tbox.pack_start(tl, False, False, 0)
+                if comment:
+                    sl = Gtk.Label(label=comment)
+                    sl.set_xalign(0)
+                    sl.set_ellipsize(3)
+                    sl.get_style_context().add_class("row-subtitle")
+                    tbox.pack_start(sl, False, False, 0)
+                hbox.pack_start(tbox, True, True, 0)
+
+                sw = Gtk.Switch()
+                sw.set_valign(Gtk.Align.CENTER)
+                sw.set_active(enabled)
+
+                def _on_toggle(s: Gtk.Switch, path: Path = dfile) -> None:
+                    k = GLib.KeyFile()
+                    try:
+                        k.load_from_file(str(path), GLib.KeyFileFlags.KEEP_COMMENTS | GLib.KeyFileFlags.KEEP_TRANSLATIONS)
+                        k.set_boolean("Desktop Entry", "X-GNOME-Autostart-enabled", s.get_active())
+                        k.save_to_file(str(path))
+                    except GLib.Error:
+                        pass
+
+                sw.connect("notify::active", lambda s, _p, fn=_on_toggle: fn(s))
+
+                rm_btn = Gtk.Button(label="×")
+                rm_btn.set_valign(Gtk.Align.CENTER)
+                rm_btn.set_tooltip_text("Remove startup entry")
+                rm_btn.get_style_context().add_class("pill-button")
+
+                def _on_remove(_b: Gtk.Button, path: Path = dfile) -> None:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    _rebuild_startup_list()
+
+                rm_btn.connect("clicked", _on_remove)
+                hbox.pack_end(rm_btn, False, False, 0)
+                hbox.pack_end(sw, False, False, 0)
+                row.add(hbox)
+                grp.add_row(row)
+
+        startup_list_container.pack_start(grp, False, False, 0)
+        startup_list_container.show_all()
+
+    def _open_add_startup_dialog() -> None:
+        parent = page.get_toplevel()
+        dlg = Gtk.Dialog(
+            title="Add Startup Application",
+            transient_for=parent if isinstance(parent, Gtk.Window) else None,
+            modal=True,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_ADD, Gtk.ResponseType.OK,
+        )
+        dlg.set_default_size(400, -1)
+        area = dlg.get_content_area()
+        area.set_spacing(10)
+        area.set_margin_top(12)
+        area.set_margin_bottom(12)
+        area.set_margin_start(14)
+        area.set_margin_end(14)
+
+        name_entry = Gtk.Entry()
+        name_entry.set_placeholder_text("Application name")
+        cmd_entry = Gtk.Entry()
+        cmd_entry.set_placeholder_text("Command to run (e.g. /usr/bin/my-app)")
+        comment_entry = Gtk.Entry()
+        comment_entry.set_placeholder_text("Optional description")
+        delay_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=0, lower=0, upper=300, step_increment=1),
+            digits=0,
+        )
+
+        for lbl_txt, w in [
+            ("Name", name_entry),
+            ("Command", cmd_entry),
+            ("Comment", comment_entry),
+            ("Startup Delay (seconds)", delay_spin),
+        ]:
+            lbl = Gtk.Label(label=lbl_txt)
+            lbl.set_xalign(0)
+            area.pack_start(lbl, False, False, 0)
+            area.pack_start(w, False, False, 0)
+
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            name_val = name_entry.get_text().strip()
+            cmd_val = cmd_entry.get_text().strip()
+            if name_val and cmd_val:
+                autostart_dir.mkdir(parents=True, exist_ok=True)
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name_val).strip("-").lower() or "custom-app"
+                target = autostart_dir / f"{slug}.desktop"
+                kf = GLib.KeyFile()
+                kf.set_string("Desktop Entry", "Type", "Application")
+                kf.set_string("Desktop Entry", "Name", name_val)
+                kf.set_string("Desktop Entry", "Exec", cmd_val)
+                if comment_entry.get_text().strip():
+                    kf.set_string("Desktop Entry", "Comment", comment_entry.get_text().strip())
+                kf.set_boolean("Desktop Entry", "X-GNOME-Autostart-enabled", True)
+                if int(delay_spin.get_value()) > 0:
+                    kf.set_integer("Desktop Entry", "X-GNOME-Autostart-Delay", int(delay_spin.get_value()))
+                try:
+                    kf.save_to_file(str(target))
+                except GLib.Error:
+                    pass
+                _rebuild_startup_list()
+        dlg.destroy()
+
+    _rebuild_startup_list()
+    startup_box.pack_start(startup_list_container, False, False, 0)
+
+    # Wire hub navigation rows -> dedicated slide-in sub-pages
+    hub_items = [
+        ("desktop", "Desktop", "Desktop icons and multi-monitor layout", "user-desktop-symbolic", desktop_box),
+        ("general", "General", "Compositor, logout timer, and memory limits", "preferences-system-symbolic", general_box),
+        ("gestures", "Gestures", "Touchpad and touchscreen multi-finger gestures", "input-touchpad-symbolic", gestures_box),
+        ("language", "Language & Input", "System locale, region, and input methods", "preferences-desktop-locale-symbolic", lang_box),
+        ("notifications", "Notifications", "Pop-up alerts, position, and duration", "preferences-system-notifications-symbolic", notif_box),
+        ("panel", "Panel", "Auto-hide, panel height, and edit mode", "view-continuous-symbolic", panel_box),
+        ("preferred", "Preferred Apps", "Default browser, mail, media, and document apps", "application-x-executable-symbolic", pref_apps_box),
+        ("screensaver", "Screensaver", "Idle activation, lock delay, and lock screen display", "preferences-desktop-screensaver-symbolic", ss_box),
+        ("startup", "Startup Apps", "Applications launched automatically at login", "system-run-symbolic", startup_box),
+    ]
+
+    hub_group = SettingsGroup()
+    for tid, tlabel, tsub, ticon, twidget in hub_items:
+        sub_page = SettingsPage(
+            tlabel,
+            tsub,
+            back_label="Preferences",
+            on_back=lambda: pref_stack.set_visible_child_name("main"),
+        )
+        sub_page.add_group(twidget)
+        pref_stack.add_named(sub_page, tid)
+
+        hub_group.add_row(
+            NavigationRow(
+                tlabel,
+                lambda name=tid: pref_stack.set_visible_child_name(name),
+                subtitle=tsub,
+                icon_name=ticon,
+            )
+        )
+
+    page.add_group(hub_group)
+    pref_stack.add_named(page, "main")
+    pref_stack.set_visible_child_name("main")
+    return pref_stack
+
+
+def _parse_xrandr_outputs() -> list[dict]:
+    """Parse connected displays, modes, refresh rates, and rotation from `xrandr --query`."""
+    try:
+        out = subprocess.check_output(
+            ["xrandr", "--query"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except Exception:
+        return []
+
+    outputs: list[dict] = []
+    current: dict | None = None
+    for line in out.splitlines():
+        if " connected" in line:
+            parts = line.split()
+            name = parts[0]
+            primary = "primary" in parts
+            rotation = "normal"
+            for tok in parts:
+                if tok in ("left", "right", "inverted"):
+                    rotation = tok
+                    break
+            current = {
+                "name": name,
+                "primary": primary,
+                "rotation": rotation,
+                "active_mode": "",
+                "active_rate": "",
+                "modes": [],
+                "rates_by_mode": {},
+            }
+            outputs.append(current)
+        elif " disconnected" in line:
+            current = None
+        elif current is not None and line.startswith("   "):
+            parts = line.split()
+            if not parts:
+                continue
+            mode = parts[0]
+            if "x" not in mode:
+                continue
+            if mode not in current["modes"]:
+                current["modes"].append(mode)
+            rates = current["rates_by_mode"].setdefault(mode, [])
+            for tok in parts[1:]:
+                is_active = "*" in tok
+                clean = tok.replace("*", "").replace("+", "")
+                try:
+                    float(clean)
+                except ValueError:
+                    continue
+                if clean not in rates:
+                    rates.append(clean)
+                if is_active:
+                    current["active_mode"] = mode
+                    current["active_rate"] = clean
+    return outputs
+
+
+def _build_bluetooth_box() -> Gtk.Box:
+    """Native BlueZ D-Bus Bluetooth panel (power, discoverable, scan, paired & nearby devices)."""
+    bt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except Exception:
+        bus = None
+
+    def _launch_blueman() -> None:
+        try:
+            subprocess.Popen(
+                ["blueman-manager"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            pass
+
+    def _get_managed_objects() -> dict:
+        if bus is None:
+            return {}
+        try:
+            res = bus.call_sync(
+                "org.bluez",
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+                None,
+                GLib.VariantType.new("(a{oa{sa{sv}}})"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            return res.unpack()[0]
+        except Exception:
+            return {}
+
+    def _set_adapter_prop(adapter_path: str, prop: str, val: GLib.Variant) -> None:
+        if bus is None:
+            return
+        bus.call(
+            "org.bluez",
+            adapter_path,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            GLib.Variant("(ssv)", ("org.bluez.Adapter1", prop, val)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+            None,
+        )
+
+    def _call_bluez(obj_path: str, iface_name: str, method: str, params=None, on_done=None) -> None:
+        if bus is None:
+            return
+
+        def _cb(conn, result, _user_data=None) -> None:
+            try:
+                conn.call_finish(result)
+            except Exception:
+                pass
+            if on_done is not None:
+                GLib.idle_add(on_done)
+
+        bus.call(
+            "org.bluez",
+            obj_path,
+            iface_name,
+            method,
+            params,
+            None,
+            Gio.DBusCallFlags.NONE,
+            15000,
+            None,
+            _cb,
+            None,
+        )
+
+    content_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    bt_box.pack_start(content_container, False, False, 0)
+
+    def _refresh_bt() -> bool:
+        for child in content_container.get_children():
+            content_container.remove(child)
+
+        objects = _get_managed_objects()
+        adapter_path: str | None = None
+        adapter_props: dict = {}
+        devices: list[tuple[str, dict, int | None]] = []
+
+        for path, ifaces in objects.items():
+            if "org.bluez.Adapter1" in ifaces and adapter_path is None:
+                adapter_path = path
+                adapter_props = ifaces["org.bluez.Adapter1"]
+            if "org.bluez.Device1" in ifaces:
+                dev_props = ifaces["org.bluez.Device1"]
+                batt = None
+                if "org.bluez.Battery1" in ifaces:
+                    batt = ifaces["org.bluez.Battery1"].get("Percentage")
+                devices.append((path, dev_props, batt))
+
+        blueman_btn = Gtk.Button(label="Open Blueman")
+        blueman_btn.get_style_context().add_class("pill-button")
+        blueman_btn.connect("clicked", lambda _b: _launch_blueman())
+
+        if adapter_path is None:
+            grp = SettingsGroup("Bluetooth", header_suffix=blueman_btn)
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            lbl = Gtk.Label(label="No Bluetooth adapter found or BlueZ service is not running.")
+            lbl.set_xalign(0)
+            lbl.get_style_context().add_class("row-subtitle")
+            row.add(lbl)
+            grp.add_row(row)
+            content_container.pack_start(grp, False, False, 0)
+            content_container.show_all()
+            return False
+
+        powered = bool(adapter_props.get("Powered", False))
+        discoverable = bool(adapter_props.get("Discoverable", False))
+        discovering = bool(adapter_props.get("Discovering", False))
+
+        # Adapter controls group
+        ctrl_group = SettingsGroup("Adapter", header_suffix=blueman_btn)
+
+        def _make_bt_switch_row(title: str, subtitle: str, initial: bool, sensitive: bool, on_toggle) -> Gtk.ListBoxRow:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+            tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            tl = Gtk.Label(label=title)
+            tl.set_xalign(0)
+            tl.get_style_context().add_class("row-title")
+            sl = Gtk.Label(label=subtitle)
+            sl.set_xalign(0)
+            sl.get_style_context().add_class("row-subtitle")
+            tbox.pack_start(tl, False, False, 0)
+            tbox.pack_start(sl, False, False, 0)
+            hbox.pack_start(tbox, True, True, 0)
+            sw = Gtk.Switch()
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_active(initial)
+            sw.set_sensitive(sensitive)
+            sw.connect("notify::active", lambda s, _p: on_toggle(s.get_active()))
+            hbox.pack_end(sw, False, False, 0)
+            row.add(hbox)
+            return row
+
+        ctrl_group.add_row(
+            _make_bt_switch_row(
+                "Bluetooth",
+                f"Adapter: {adapter_props.get('Alias', adapter_props.get('Name', 'Default'))}",
+                powered,
+                True,
+                lambda on, ap=adapter_path: (
+                    _set_adapter_prop(ap, "Powered", GLib.Variant("b", on)),
+                    GLib.timeout_add(350, _refresh_bt),
+                ),
+            )
+        )
+        ctrl_group.add_row(
+            _make_bt_switch_row(
+                "Discoverable",
+                "Allow nearby Bluetooth devices to find this computer",
+                discoverable,
+                powered,
+                lambda on, ap=adapter_path: _set_adapter_prop(ap, "Discoverable", GLib.Variant("b", on)),
+            )
+        )
+
+        scan_btn_label = "Stop Scanning" if discovering else "Scan for Devices"
+        scan_row = ActionRow(
+            "Device Discovery",
+            scan_btn_label,
+            lambda ap=adapter_path, disc=discovering: _call_bluez(
+                ap,
+                "org.bluez.Adapter1",
+                "StopDiscovery" if disc else "StartDiscovery",
+                on_done=_refresh_bt,
+            ),
+            subtitle="Scanning for nearby Bluetooth devices…" if discovering else "Search for new devices to pair",
+        )
+        scan_row.set_sensitive(powered)
+        ctrl_group.add_row(scan_row)
+        content_container.pack_start(ctrl_group, False, False, 0)
+
+        # Split paired vs nearby
+        paired_devs = [d for d in devices if d[1].get("Paired", False)]
+        nearby_devs = [d for d in devices if not d[1].get("Paired", False) and (d[1].get("Alias") or d[1].get("Name"))]
+
+        paired_devs.sort(key=lambda d: (not d[1].get("Connected", False), str(d[1].get("Alias", "")).lower()))
+        nearby_devs.sort(key=lambda d: str(d[1].get("Alias", "")).lower())
+
+        # Paired devices group
+        paired_grp = SettingsGroup("Paired Devices")
+        if not paired_devs:
+            erow = Gtk.ListBoxRow()
+            erow.set_activatable(False)
+            el = Gtk.Label(label="No paired Bluetooth devices.")
+            el.set_xalign(0)
+            el.get_style_context().add_class("row-subtitle")
+            erow.add(el)
+            paired_grp.add_row(erow)
+        else:
+            for dev_path, props, batt in paired_devs:
+                name = props.get("Alias") or props.get("Name") or props.get("Address", "Unknown")
+                connected = bool(props.get("Connected", False))
+                icon_name = props.get("Icon", "bluetooth-symbolic")
+                status_parts = ["Connected" if connected else "Disconnected"]
+                if batt is not None:
+                    status_parts.append(f"Battery {batt}%")
+                subtitle = "  •  ".join(status_parts)
+
+                row = Gtk.ListBoxRow()
+                row.set_activatable(False)
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                ico = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+                ico.set_pixel_size(20)
+                hbox.pack_start(ico, False, False, 0)
+
+                tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                tl = Gtk.Label(label=name)
+                tl.set_xalign(0)
+                tl.get_style_context().add_class("row-title")
+                sl = Gtk.Label(label=subtitle)
+                sl.set_xalign(0)
+                sl.get_style_context().add_class("row-subtitle")
+                tbox.pack_start(tl, False, False, 0)
+                tbox.pack_start(sl, False, False, 0)
+                hbox.pack_start(tbox, True, True, 0)
+
+                conn_btn = Gtk.Button(label="Disconnect" if connected else "Connect")
+                conn_btn.set_valign(Gtk.Align.CENTER)
+                conn_btn.set_sensitive(powered)
+                conn_btn.get_style_context().add_class("pill-button")
+                conn_btn.connect(
+                    "clicked",
+                    lambda _b, dp=dev_path, c=connected: _call_bluez(
+                        dp,
+                        "org.bluez.Device1",
+                        "Disconnect" if c else "Connect",
+                        on_done=_refresh_bt,
+                    ),
+                )
+
+                rm_btn = Gtk.Button(label="×")
+                rm_btn.set_valign(Gtk.Align.CENTER)
+                rm_btn.set_tooltip_text("Forget device")
+                rm_btn.get_style_context().add_class("pill-button")
+                rm_btn.connect(
+                    "clicked",
+                    lambda _b, ap=adapter_path, dp=dev_path: _call_bluez(
+                        ap,
+                        "org.bluez.Adapter1",
+                        "RemoveDevice",
+                        GLib.Variant("(o)", (dp,)),
+                        on_done=_refresh_bt,
+                    ),
+                )
+
+                hbox.pack_end(rm_btn, False, False, 0)
+                hbox.pack_end(conn_btn, False, False, 0)
+                row.add(hbox)
+                paired_grp.add_row(row)
+        content_container.pack_start(paired_grp, False, False, 0)
+
+        # Nearby devices group (shown when scanning or when nearby devices exist)
+        if nearby_devs:
+            nearby_grp = SettingsGroup("Available Devices")
+            for dev_path, props, _batt in nearby_devs[:15]:
+                name = props.get("Alias") or props.get("Name") or props.get("Address", "Unknown")
+                addr = props.get("Address", "")
+                nearby_grp.add_row(
+                    ActionRow(
+                        name,
+                        "Pair",
+                        lambda dp=dev_path: _call_bluez(dp, "org.bluez.Device1", "Pair", on_done=_refresh_bt),
+                        subtitle=addr,
+                    )
+                )
+            content_container.pack_start(nearby_grp, False, False, 0)
+
+        content_container.show_all()
+        return False
+
+    # Subscribe to live BlueZ device additions/removals
+    if bus is not None:
+        debounce = {"id": 0}
+
+        def _schedule_refresh(*_args) -> None:
+            if debounce["id"]:
+                return
+
+            def _run() -> bool:
+                debounce["id"] = 0
+                _refresh_bt()
+                return False
+
+            debounce["id"] = GLib.timeout_add(300, _run)
+
+        for sig in ("InterfacesAdded", "InterfacesRemoved"):
+            bus.signal_subscribe(
+                "org.bluez",
+                "org.freedesktop.DBus.ObjectManager",
+                sig,
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _schedule_refresh,
+            )
+
+    _refresh_bt()
+    return bt_box
+
+
+def _build_color_box() -> Gtk.Box:
+    """Color management sub-page using colormgr + Cinnamon color settings."""
+    color_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    color_settings = safe_settings("org.cinnamon.settings-daemon.plugins.color")
+    devices_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+    def _parse_colormgr_devices() -> list[dict[str, str]]:
+        try:
+            out = subprocess.check_output(
+                ["colormgr", "get-devices"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            return []
+        devices: list[dict[str, str]] = []
+        cur: dict[str, str] = {}
+        for raw_line in out.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if cur:
+                    devices.append(cur)
+                    cur = {}
+                continue
+            if ":" in line:
+                k, v = line.split(":", 1)
+                k = k.strip()
+                v = v.strip()
+                if k in ("Object Path", "Type", "Model", "Vendor", "Enabled", "Device ID"):
+                    cur[k] = v
+                elif k == "Title" and "Profile" not in cur:
+                    cur["Profile"] = v
+        if cur:
+            devices.append(cur)
+        return devices
+
+    def _rebuild_color_devices() -> None:
+        for child in devices_container.get_children():
+            devices_container.remove(child)
+
+        header_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ref_btn = Gtk.Button(label="Refresh")
+        ref_btn.get_style_context().add_class("pill-button")
+        ref_btn.connect("clicked", lambda _b: _rebuild_color_devices())
+        adv_btn = Gtk.Button(label="Manage Profiles")
+        adv_btn.get_style_context().add_class("pill-button")
+        adv_btn.connect("clicked", lambda _b: _launch_cinnamon_module("color"))
+        header_btns.pack_start(ref_btn, False, False, 0)
+        header_btns.pack_start(adv_btn, False, False, 0)
+
+        grp = SettingsGroup("Color-Managed Devices", header_suffix=header_btns)
+        devs = _parse_colormgr_devices()
+        if not devs:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            lbl = Gtk.Label(label="No color-managed devices detected by colord.")
+            lbl.set_xalign(0)
+            lbl.get_style_context().add_class("row-subtitle")
+            row.add(lbl)
+            grp.add_row(row)
+        else:
+            for dev in devs:
+                dtype = dev.get("Type", "device").capitalize()
+                model = dev.get("Model") or dev.get("Device ID") or dtype
+                profile = dev.get("Profile") or "Default / Automatic"
+                enabled = dev.get("Enabled", "Yes")
+                sub = f"{dtype}  •  Profile: {profile}  •  Enabled: {enabled}"
+
+                row = Gtk.ListBoxRow()
+                row.set_activatable(False)
+                tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                tl = Gtk.Label(label=model)
+                tl.set_xalign(0)
+                tl.get_style_context().add_class("row-title")
+                sl = Gtk.Label(label=sub)
+                sl.set_xalign(0)
+                sl.set_line_wrap(True)
+                sl.get_style_context().add_class("row-subtitle")
+                tbox.pack_start(tl, False, False, 0)
+                tbox.pack_start(sl, False, False, 0)
+                row.add(tbox)
+                grp.add_row(row)
+
+        devices_container.pack_start(grp, False, False, 0)
+        devices_container.show_all()
+
+    _rebuild_color_devices()
+    color_box.pack_start(devices_container, False, False, 0)
+
+    cal_group = SettingsGroup("Calibration Reminders")
+    cal_group.add_row(
+        SpinRow(
+            "Display Recalibration Threshold (days)",
+            subtitle="Days before warning that a display profile is outdated (0 = never)",
+            min_val=0,
+            max_val=365,
+            step=15,
+            settings=color_settings,
+            key="recalibrate-display-threshold",
+        )
+    )
+    cal_group.add_row(
+        SpinRow(
+            "Printer Recalibration Threshold (days)",
+            subtitle="Days before warning that a printer profile is outdated (0 = never)",
+            min_val=0,
+            max_val=365,
+            step=15,
+            settings=color_settings,
+            key="recalibrate-printer-threshold",
+        )
+    )
+    color_box.pack_start(cal_group, False, False, 0)
+    return color_box
+
+
+def _build_disks_box() -> Gtk.Box:
+    """Disks & Storage overview using lsblk + GNOME Disks launcher."""
+    disks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    drives_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+    def _launch_gnome_disks() -> None:
+        try:
+            subprocess.Popen(
+                ["gnome-disks"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            pass
+
+    def _fmt_bytes(n: int) -> str:
+        val = float(n)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if val < 1024.0 or unit == "TB":
+                return f"{val:.1f} {unit}"
+            val /= 1024.0
+        return f"{val:.1f} TB"
+
+    def _rebuild_disks() -> None:
+        for child in drives_container.get_children():
+            drives_container.remove(child)
+
+        header_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ref_btn = Gtk.Button(label="Refresh")
+        ref_btn.get_style_context().add_class("pill-button")
+        ref_btn.connect("clicked", lambda _b: _rebuild_disks())
+        gd_btn = Gtk.Button(label="Open GNOME Disks")
+        gd_btn.get_style_context().add_class("pill-button")
+        gd_btn.connect("clicked", lambda _b: _launch_gnome_disks())
+        header_btns.pack_start(ref_btn, False, False, 0)
+        header_btns.pack_start(gd_btn, False, False, 0)
+
+        try:
+            raw = subprocess.check_output(
+                ["lsblk", "-J", "-o", "NAME,MODEL,SIZE,TRAN,ROTA,MOUNTPOINT,FSTYPE,LABEL,TYPE"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            blockdevs = json.loads(raw).get("blockdevices", [])
+        except Exception:
+            blockdevs = []
+
+        disks = [d for d in blockdevs if d.get("type") == "disk"]
+        if not disks:
+            grp = SettingsGroup("Storage Drives", header_suffix=header_btns)
+            grp.add_row(
+                ActionRow(
+                    "Disks Utility",
+                    "Open GNOME Disks",
+                    _launch_gnome_disks,
+                    subtitle="Manage partitions, SMART data, and drive benchmarks",
+                )
+            )
+            drives_container.pack_start(grp, False, False, 0)
+        else:
+            for idx, disk in enumerate(disks):
+                model = (disk.get("model") or disk.get("name") or "Drive").strip()
+                size = disk.get("size") or ""
+                tran = (disk.get("tran") or "").upper()
+                kind = "HDD" if disk.get("rota") else "SSD"
+                meta = "  •  ".join(p for p in [size, tran, kind] if p)
+                grp = SettingsGroup(
+                    f"{model} ({meta})" if meta else model,
+                    header_suffix=header_btns if idx == 0 else None,
+                )
+
+                parts: list[dict] = []
+                def _collect_parts(node: dict) -> None:
+                    for ch in node.get("children", []) or []:
+                        if ch.get("type") in ("part", "crypt", "lvm"):
+                            parts.append(ch)
+                        _collect_parts(ch)
+                _collect_parts(disk)
+
+                if not parts:
+                    row = Gtk.ListBoxRow()
+                    row.set_activatable(False)
+                    lbl = Gtk.Label(label=f"/dev/{disk.get('name', '')}  •  No partitions")
+                    lbl.set_xalign(0)
+                    lbl.get_style_context().add_class("row-subtitle")
+                    row.add(lbl)
+                    grp.add_row(row)
+                else:
+                    for part in parts:
+                        pname = part.get("label") or f"/dev/{part.get('name', '')}"
+                        psize = part.get("size") or ""
+                        fstype = part.get("fstype") or "Unformatted"
+                        mp = part.get("mountpoint") or ""
+                        sub_bits = [psize, fstype]
+                        if mp:
+                            sub_bits.append(f"Mounted at {mp}")
+                            try:
+                                usage = shutil.disk_usage(mp)
+                                pct = int(round((usage.used / usage.total) * 100)) if usage.total else 0
+                                sub_bits.append(f"{_fmt_bytes(usage.free)} free ({pct}% used)")
+                            except OSError:
+                                pass
+                        else:
+                            sub_bits.append("Not mounted")
+
+                        row = Gtk.ListBoxRow()
+                        row.set_activatable(False)
+                        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                        tl = Gtk.Label(label=pname)
+                        tl.set_xalign(0)
+                        tl.get_style_context().add_class("row-title")
+                        sl = Gtk.Label(label="  •  ".join(b for b in sub_bits if b))
+                        sl.set_xalign(0)
+                        sl.set_line_wrap(True)
+                        sl.get_style_context().add_class("row-subtitle")
+                        tbox.pack_start(tl, False, False, 0)
+                        tbox.pack_start(sl, False, False, 0)
+                        row.add(tbox)
+                        grp.add_row(row)
+
+                drives_container.pack_start(grp, False, False, 0)
+
+        drives_container.show_all()
+
+    _rebuild_disks()
+    disks_box.pack_start(drives_container, False, False, 0)
+    return disks_box
+
+
+def _build_tablet_box() -> Gtk.Box:
+    """Graphics Tablet sub-page (Wacom/stylus detection + Cinnamon Wacom launcher)."""
+    tablet_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    devs_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+    def _detect_tablets() -> list[str]:
+        try:
+            out = subprocess.check_output(
+                ["xsetwacom", "--list", "devices"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            return [line.strip() for line in out.splitlines() if line.strip()]
+        except Exception:
+            return []
+
+    def _rebuild_tablets() -> None:
+        for child in devs_container.get_children():
+            devs_container.remove(child)
+
+        header_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ref_btn = Gtk.Button(label="Refresh")
+        ref_btn.get_style_context().add_class("pill-button")
+        ref_btn.connect("clicked", lambda _b: _rebuild_tablets())
+        open_btn = Gtk.Button(label="Calibrate & Map Buttons")
+        open_btn.get_style_context().add_class("pill-button")
+        open_btn.connect("clicked", lambda _b: _launch_cinnamon_module("wacom"))
+        header_btns.pack_start(ref_btn, False, False, 0)
+        header_btns.pack_start(open_btn, False, False, 0)
+
+        grp = SettingsGroup("Connected Tablets", header_suffix=header_btns)
+        devs = _detect_tablets()
+        if not devs:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            lbl = Gtk.Label(
+                label="No graphics tablet detected. Connect a Wacom or drawing tablet and click Refresh."
+            )
+            lbl.set_xalign(0)
+            lbl.set_line_wrap(True)
+            lbl.get_style_context().add_class("row-subtitle")
+            row.add(lbl)
+            grp.add_row(row)
+        else:
+            for dline in devs:
+                row = Gtk.ListBoxRow()
+                row.set_activatable(False)
+                lbl = Gtk.Label(label=dline)
+                lbl.set_xalign(0)
+                lbl.get_style_context().add_class("row-title")
+                row.add(lbl)
+                grp.add_row(row)
+
+        devs_container.pack_start(grp, False, False, 0)
+        devs_container.show_all()
+
+    _rebuild_tablets()
+    tablet_box.pack_start(devs_container, False, False, 0)
+    return tablet_box
+
+
+def _build_keyboard_box(on_open_shortcuts) -> Gtk.Box:
+    """Keyboard settings sub-page (typing, repeat, cursor blink, layouts & shortcuts link)."""
+    kbd_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+    kbd = safe_settings("org.cinnamon.desktop.peripherals.keyboard")
+    iface = safe_settings("org.cinnamon.desktop.interface")
+    in_src = safe_settings("org.cinnamon.desktop.input-sources")
+
+    typing_grp = SettingsGroup("Typing & Key Repeat")
+    rep_master = SwitchRow(
+        "Enable Key Repeat",
+        subtitle="Repeat characters when a key is held down",
+        settings=kbd,
+        key="repeat",
+    )
+    rep_delay = SpinRow(
+        "Repeat Delay (ms)",
+        subtitle="Time before a held key begins repeating",
+        min_val=100,
+        max_val=2000,
+        step=50,
+        settings=kbd,
+        key="delay",
+    )
+    rep_interval = SpinRow(
+        "Repeat Interval (ms)",
+        subtitle="Delay between repeated keystrokes (lower is faster)",
+        min_val=10,
+        max_val=110,
+        step=5,
+        settings=kbd,
+        key="repeat-interval",
+    )
+    typing_grp.add_row(rep_master)
+    typing_grp.add_row(rep_delay)
+    typing_grp.add_row(rep_interval)
+
+    def _sync_rep(*_a) -> None:
+        on = rep_master.switch.get_active()
+        rep_delay.set_sensitive(on)
+        rep_interval.set_sensitive(on)
+
+    rep_master.switch.connect("notify::active", _sync_rep)
+    _sync_rep()
+
+    typing_grp.add_row(
+        SwitchRow(
+            "Remember Num Lock State",
+            subtitle="Restore your previous Num Lock state at login",
+            settings=kbd,
+            key="remember-numlock-state",
+        )
+    )
+    blink_master = SwitchRow(
+        "Cursor Blinks in Text Fields",
+        settings=iface,
+        key="cursor-blink",
+    )
+    blink_time = SpinRow(
+        "Cursor Blink Speed (ms)",
+        min_val=100,
+        max_val=2500,
+        step=100,
+        settings=iface,
+        key="cursor-blink-time",
+    )
+    typing_grp.add_row(blink_master)
+    typing_grp.add_row(blink_time)
+
+    def _sync_blink(*_a) -> None:
+        blink_time.set_sensitive(blink_master.switch.get_active())
+
+    blink_master.switch.connect("notify::active", _sync_blink)
+    _sync_blink()
+    kbd_box.pack_start(typing_grp, False, False, 0)
+
+    layouts_grp = SettingsGroup("Layouts & Shortcuts")
+    layouts_grp.add_row(
+        NavigationRow(
+            "Keyboard Shortcuts",
+            on_open_shortcuts,
+            subtitle="View and modify all system shortcuts and add custom shortcuts",
+            icon_name="preferences-desktop-keyboard-shortcuts-symbolic",
+        )
+    )
+    layouts_grp.add_row(
+        SwitchRow(
+            "Use Separate Layout Per Window",
+            subtitle="Remember a different keyboard layout for each open window",
+            settings=in_src,
+            key="per-window",
+        )
+    )
+    layouts_grp.add_row(
+        SwitchRow(
+            "Show Country Flags for Layouts",
+            subtitle="Display flags instead of text codes in the panel layout indicator",
+            settings=iface,
+            key="keyboard-layout-show-flags",
+        )
+    )
+    layouts_grp.add_row(
+        SwitchRow(
+            "Use Uppercase Layout Labels",
+            settings=iface,
+            key="keyboard-layout-use-upper",
+        )
+    )
+    layouts_grp.add_row(
+        ActionRow(
+            "Keyboard Layouts",
+            "Manage Layouts",
+            lambda: _launch_cinnamon_module("keyboard"),
+            subtitle="Add, remove, or reorder XKB keyboard layouts",
+        )
+    )
+    kbd_box.pack_start(layouts_grp, False, False, 0)
+    return kbd_box
+
+
+def _build_shortcuts_subpage(on_back) -> SettingsPage:
+    """Dedicated Keyboard Shortcuts sub-page: all Cinnamon shortcuts + custom shortcuts."""
+    page = SettingsPage(
+        "Keyboard Shortcuts",
+        "Click any shortcut to record a new key combination, or add your own custom shortcuts.",
+        back_label="Keyboard",
+        on_back=on_back,
+    )
+
+    def _fmt_accel(accel: str) -> str:
+        if not accel:
+            return "Disabled"
+        keyval, mods = Gtk.accelerator_parse(accel)
+        if keyval == 0:
+            return accel
+        label = Gtk.accelerator_get_label(keyval, mods)
+        return label or accel
+
+    def _humanize_key(key: str) -> str:
+        return key.replace("-", " ").replace("_", " ").strip().title()
+
+    def _capture_shortcut(title: str, on_result) -> None:
+        parent = page.get_toplevel()
+        dlg = Gtk.Dialog(
+            title=f"Set Shortcut — {title}",
+            transient_for=parent if isinstance(parent, Gtk.Window) else None,
+            modal=True,
+        )
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Disable", Gtk.ResponseType.REJECT)
+        dlg.set_default_size(380, 140)
+        area = dlg.get_content_area()
+        area.set_margin_top(18)
+        area.set_margin_bottom(14)
+        area.set_margin_start(18)
+        area.set_margin_end(18)
+        lbl = Gtk.Label(
+            label="Press the new key combination now.\nPress Backspace to disable, or Escape to cancel."
+        )
+        lbl.set_justify(Gtk.Justification.CENTER)
+        lbl.set_line_wrap(True)
+        area.pack_start(lbl, True, True, 0)
+
+        captured = {"accel": None}
+        modifier_keys = {
+            Gdk.KEY_Shift_L, Gdk.KEY_Shift_R,
+            Gdk.KEY_Control_L, Gdk.KEY_Control_R,
+            Gdk.KEY_Alt_L, Gdk.KEY_Alt_R,
+            Gdk.KEY_Super_L, Gdk.KEY_Super_R,
+            Gdk.KEY_Meta_L, Gdk.KEY_Meta_R,
+            Gdk.KEY_ISO_Level3_Shift,
+        }
+
+        def _on_key(_d, ev: Gdk.EventKey) -> bool:
+            if ev.keyval in modifier_keys:
+                return True
+            mods = ev.state & Gtk.accelerator_get_default_mod_mask()
+            if ev.keyval == Gdk.KEY_Escape and mods == 0:
+                dlg.response(Gtk.ResponseType.CANCEL)
+                return True
+            if ev.keyval == Gdk.KEY_BackSpace and mods == 0:
+                dlg.response(Gtk.ResponseType.REJECT)
+                return True
+            accel = Gtk.accelerator_name(ev.keyval, mods)
+            if accel:
+                captured["accel"] = accel
+                dlg.response(Gtk.ResponseType.OK)
+            return True
+
+        dlg.connect("key-press-event", _on_key)
+        dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+
+        if resp == Gtk.ResponseType.OK and captured["accel"]:
+            on_result(captured["accel"])
+        elif resp == Gtk.ResponseType.REJECT:
+            on_result("")
+
+    # Search bar
+    sc_search = Gtk.SearchEntry()
+    sc_search.set_placeholder_text("Search all shortcuts…")
+    page.add_group(sc_search)
+
+    # --- Custom Shortcuts (org.cinnamon.desktop.keybindings -> custom-list) ---
+    kb_root = safe_settings("org.cinnamon.desktop.keybindings")
+    custom_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    custom_rows_index: list[tuple[Gtk.ListBoxRow, str]] = []
+
+    def _custom_settings(cid: str) -> Gio.Settings:
+        return Gio.Settings.new_with_path(
+            "org.cinnamon.desktop.keybindings.custom-keybinding",
+            f"/org/cinnamon/desktop/keybindings/custom-keybindings/{cid}/",
+        )
+
+    def _rebuild_custom_shortcuts() -> None:
+        for child in custom_container.get_children():
+            custom_container.remove(child)
+        custom_rows_index.clear()
+
+        add_btn = Gtk.Button(label="+ Add Custom Shortcut")
+        add_btn.get_style_context().add_class("pill-button")
+        add_btn.connect("clicked", lambda _b: _open_add_custom_dialog())
+
+        cgrp = SettingsGroup("Custom Shortcuts", header_suffix=add_btn)
+        cids = list(kb_root.get_strv("custom-list")) if kb_root is not None else []
+        if not cids:
+            erow = Gtk.ListBoxRow()
+            erow.set_activatable(False)
+            el = Gtk.Label(label="No custom shortcuts yet. Click '+ Add Custom Shortcut' to create one.")
+            el.set_xalign(0)
+            el.get_style_context().add_class("row-subtitle")
+            erow.add(el)
+            cgrp.add_row(erow)
+        else:
+            for cid in cids:
+                cs = _custom_settings(cid)
+                cname = cs.get_string("name") or cid
+                ccmd = cs.get_string("command") or ""
+                cbindings = cs.get_strv("binding")
+                caccel = cbindings[0] if cbindings else ""
+
+                row = Gtk.ListBoxRow()
+                row.set_activatable(False)
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                tl = Gtk.Label(label=cname)
+                tl.set_xalign(0)
+                tl.get_style_context().add_class("row-title")
+                sl = Gtk.Label(label=ccmd)
+                sl.set_xalign(0)
+                sl.set_ellipsize(3)
+                sl.get_style_context().add_class("row-subtitle")
+                tbox.pack_start(tl, False, False, 0)
+                tbox.pack_start(sl, False, False, 0)
+                hbox.pack_start(tbox, True, True, 0)
+
+                sc_btn = Gtk.Button(label=_fmt_accel(caccel))
+                sc_btn.set_valign(Gtk.Align.CENTER)
+                sc_btn.get_style_context().add_class("pill-button")
+
+                def _on_set_custom(acc: str, s=cs, b=sc_btn) -> None:
+                    s.set_strv("binding", [acc] if acc else [])
+                    b.set_label(_fmt_accel(acc))
+
+                sc_btn.connect(
+                    "clicked",
+                    lambda _b, t=cname, cb=_on_set_custom: _capture_shortcut(t, cb),
+                )
+
+                rm_btn = Gtk.Button(label="×")
+                rm_btn.set_valign(Gtk.Align.CENTER)
+                rm_btn.set_tooltip_text("Remove custom shortcut")
+                rm_btn.get_style_context().add_class("pill-button")
+
+                def _on_remove_custom(_b, target_id=cid) -> None:
+                    if kb_root is None:
+                        return
+                    cur_list = [x for x in kb_root.get_strv("custom-list") if x != target_id]
+                    kb_root.set_strv("custom-list", cur_list)
+                    _rebuild_custom_shortcuts()
+
+                rm_btn.connect("clicked", _on_remove_custom)
+                hbox.pack_end(rm_btn, False, False, 0)
+                hbox.pack_end(sc_btn, False, False, 0)
+                row.add(hbox)
+                cgrp.add_row(row)
+                custom_rows_index.append((row, f"{cname} {ccmd}".lower()))
+
+        custom_container.pack_start(cgrp, False, False, 0)
+        custom_container.show_all()
+
+    def _open_add_custom_dialog() -> None:
+        if kb_root is None:
+            return
+        parent = page.get_toplevel()
+        dlg = Gtk.Dialog(
+            title="Add Custom Shortcut",
+            transient_for=parent if isinstance(parent, Gtk.Window) else None,
+            modal=True,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_ADD, Gtk.ResponseType.OK,
+        )
+        dlg.set_default_size(400, -1)
+        area = dlg.get_content_area()
+        area.set_spacing(10)
+        area.set_margin_top(12)
+        area.set_margin_bottom(12)
+        area.set_margin_start(14)
+        area.set_margin_end(14)
+
+        name_entry = Gtk.Entry()
+        name_entry.set_placeholder_text("Shortcut name (e.g. Open Terminal)")
+        cmd_entry = Gtk.Entry()
+        cmd_entry.set_placeholder_text("Command (e.g. gnome-terminal)")
+        for lbl_txt, w in [("Name", name_entry), ("Command", cmd_entry)]:
+            lbl = Gtk.Label(label=lbl_txt)
+            lbl.set_xalign(0)
+            area.pack_start(lbl, False, False, 0)
+            area.pack_start(w, False, False, 0)
+
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            name_val = name_entry.get_text().strip()
+            cmd_val = cmd_entry.get_text().strip()
+            if name_val and cmd_val:
+                existing = list(kb_root.get_strv("custom-list"))
+                idx = 0
+                while f"custom{idx}" in existing:
+                    idx += 1
+                new_id = f"custom{idx}"
+                cs = _custom_settings(new_id)
+                cs.set_string("name", name_val)
+                cs.set_string("command", cmd_val)
+                cs.set_strv("binding", [])
+                existing.append(new_id)
+                kb_root.set_strv("custom-list", existing)
+                _rebuild_custom_shortcuts()
+        dlg.destroy()
+
+    _rebuild_custom_shortcuts()
+    page.add_group(custom_container)
+
+    # --- All Built-in Cinnamon Shortcut Schemas ---
+    SCHEMA_SECTIONS = [
+        ("General & System", "org.cinnamon.desktop.keybindings"),
+        ("Launchers, Media & Screenshots", "org.cinnamon.desktop.keybindings.media-keys"),
+        ("Windows & Workspaces", "org.cinnamon.desktop.keybindings.wm"),
+        ("Window Manager (Muffin)", "org.cinnamon.muffin.keybindings"),
+    ]
+
+    all_groups: list[tuple[SettingsGroup, list[tuple[Gtk.ListBoxRow, str]]]] = []
+    for sec_title, schema_id in SCHEMA_SECTIONS:
+        s_obj = safe_settings(schema_id)
+        if s_obj is None:
+            continue
+        schema = s_obj.get_property("settings-schema")
+        if schema is None:
+            continue
+
+        keys = sorted(schema.list_keys())
+        sgrp = SettingsGroup(sec_title)
+        sec_rows: list[tuple[Gtk.ListBoxRow, str]] = []
+
+        for key_name in keys:
+            if key_name == "custom-list":
+                continue
+            skey = schema.get_key(key_name)
+            if skey.get_value_type().dup_string() != "as":
+                continue
+            summary = skey.get_summary() or _humanize_key(key_name)
+            label_text = summary if len(summary) <= 64 else _humanize_key(key_name)
+
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+            al = Gtk.Label(label=label_text)
+            al.set_xalign(0)
+            al.set_line_wrap(True)
+            al.get_style_context().add_class("row-title")
+            hbox.pack_start(al, True, True, 0)
+
+            cur_list = s_obj.get_strv(key_name)
+            cur_accel = cur_list[0] if cur_list else ""
+            sc_btn = Gtk.Button(label=_fmt_accel(cur_accel))
+            sc_btn.set_valign(Gtk.Align.CENTER)
+            sc_btn.get_style_context().add_class("pill-button")
+
+            def _on_set_builtin(acc: str, s=s_obj, k=key_name, b=sc_btn) -> None:
+                s.set_strv(k, [acc] if acc else [])
+                b.set_label(_fmt_accel(acc))
+
+            sc_btn.connect(
+                "clicked",
+                lambda _b, t=label_text, cb=_on_set_builtin: _capture_shortcut(t, cb),
+            )
+            hbox.pack_end(sc_btn, False, False, 0)
+            row.add(hbox)
+            sgrp.add_row(row)
+            sec_rows.append((row, f"{label_text} {key_name}".lower()))
+
+        if sec_rows:
+            page.add_group(sgrp)
+            all_groups.append((sgrp, sec_rows))
+
+    def _on_sc_filter(entry: Gtk.SearchEntry) -> None:
+        q = entry.get_text().strip().lower()
+        for row, text in custom_rows_index:
+            row.set_visible(not q or q in text)
+        for grp, rows in all_groups:
+            any_vis = False
+            for row, text in rows:
+                vis = not q or q in text
+                row.set_visible(vis)
+                if vis:
+                    any_vis = True
+            grp.set_visible(any_vis)
+
+    sc_search.connect("search-changed", _on_sc_filter)
+    return page
+
+
+def build_hardware_page() -> Gtk.Stack:
+    hw_stack = Gtk.Stack()
+    hw_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+    hw_stack.set_transition_duration(180)
+
+    page = SettingsPage(
+        "Hardware",
+        "Configure displays, Bluetooth devices, and connected hardware.",
+    )
+    iface = safe_settings("org.cinnamon.desktop.interface")
+    disp_cc = safe_settings("org.cinnamon.control-center.display")
+    color_settings = safe_settings("org.cinnamon.settings-daemon.plugins.color")
+
+    # --- 1. Display sub-page ---
+    display_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+    monitors_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+    def _run_xrandr(args: list[str]) -> None:
+        try:
+            subprocess.Popen(
+                ["xrandr", *args],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            pass
+
+    def _rebuild_monitors() -> None:
+        for child in monitors_container.get_children():
+            monitors_container.remove(child)
+
+        refresh_btn = Gtk.Button(label="Refresh")
+        refresh_btn.get_style_context().add_class("pill-button")
+        refresh_btn.connect("clicked", lambda _b: _rebuild_monitors())
+
+        outputs = _parse_xrandr_outputs()
+        if not outputs:
+            grp = SettingsGroup("Displays", header_suffix=refresh_btn)
+            grp.add_row(
+                ActionRow(
+                    "Display Layout",
+                    "Open Classic Display",
+                    lambda: _launch_cinnamon_module("display"),
+                    subtitle="Could not query XRandR outputs directly — open Cinnamon Display settings",
+                )
+            )
+            monitors_container.pack_start(grp, False, False, 0)
+        else:
+            for idx, mon in enumerate(outputs):
+                name = mon["name"]
+                title = f"{name} (Primary)" if mon["primary"] else name
+                grp = SettingsGroup(
+                    title,
+                    header_suffix=refresh_btn if idx == 0 else None,
+                )
+
+                # Resolution + Refresh Rate rows
+                res_combo = Gtk.ComboBoxText()
+                rate_combo = Gtk.ComboBoxText()
+                rates_by_mode: dict[str, list[str]] = mon["rates_by_mode"]
+                updating_mode = {"flag": False}
+
+                for m in mon["modes"]:
+                    res_combo.append(m, m)
+                if mon["active_mode"]:
+                    res_combo.set_active_id(mon["active_mode"])
+
+                def _populate_rates(
+                    mode_id: str,
+                    select_rate: str = "",
+                    rc: Gtk.ComboBoxText = rate_combo,
+                    rbm: dict[str, list[str]] = rates_by_mode,
+                    upd: dict[str, bool] = updating_mode,
+                ) -> None:
+                    upd["flag"] = True
+                    try:
+                        rc.remove_all()
+                        mode_rates = rbm.get(mode_id, [])
+                        for r in mode_rates:
+                            rc.append(r, f"{r} Hz")
+                        if select_rate and select_rate in mode_rates:
+                            rc.set_active_id(select_rate)
+                        elif mode_rates:
+                            rc.set_active(0)
+                    finally:
+                        upd["flag"] = False
+
+                _populate_rates(mon["active_mode"], mon["active_rate"])
+
+                def _on_res_changed(
+                    cb: Gtk.ComboBoxText,
+                    out_name: str = name,
+                    rc: Gtk.ComboBoxText = rate_combo,
+                    rbm: dict[str, list[str]] = rates_by_mode,
+                    upd: dict[str, bool] = updating_mode,
+                ) -> None:
+                    mode = cb.get_active_id()
+                    if not mode:
+                        return
+                    _populate_rates(mode, "", rc=rc, rbm=rbm, upd=upd)
+                    rate = rc.get_active_id()
+                    if rate:
+                        _run_xrandr(["--output", out_name, "--mode", mode, "--rate", rate])
+                    else:
+                        _run_xrandr(["--output", out_name, "--mode", mode])
+
+                def _on_rate_changed(
+                    cb: Gtk.ComboBoxText,
+                    out_name: str = name,
+                    resc: Gtk.ComboBoxText = res_combo,
+                    upd: dict[str, bool] = updating_mode,
+                ) -> None:
+                    if upd["flag"]:
+                        return
+                    mode = resc.get_active_id()
+                    rate = cb.get_active_id()
+                    if mode and rate:
+                        _run_xrandr(["--output", out_name, "--mode", mode, "--rate", rate])
+
+                res_combo.connect("changed", _on_res_changed)
+                rate_combo.connect("changed", _on_rate_changed)
+
+                res_row = Gtk.ListBoxRow()
+                res_row.set_activatable(False)
+                rh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+                rt = Gtk.Label(label="Resolution")
+                rt.set_xalign(0)
+                rt.get_style_context().add_class("row-title")
+                rh.pack_start(rt, True, True, 0)
+                res_combo.set_valign(Gtk.Align.CENTER)
+                rh.pack_end(res_combo, False, False, 0)
+                res_row.add(rh)
+                grp.add_row(res_row)
+
+                rate_row = Gtk.ListBoxRow()
+                rate_row.set_activatable(False)
+                rth = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+                rtt = Gtk.Label(label="Refresh Rate")
+                rtt.set_xalign(0)
+                rtt.get_style_context().add_class("row-title")
+                rth.pack_start(rtt, True, True, 0)
+                rate_combo.set_valign(Gtk.Align.CENTER)
+                rth.pack_end(rate_combo, False, False, 0)
+                rate_row.add(rth)
+                grp.add_row(rate_row)
+
+                # Rotation row
+                rot_combo = Gtk.ComboBoxText()
+                for rval, rlbl in [
+                    ("normal", "Normal"),
+                    ("left", "Counter-Clockwise (90°)"),
+                    ("right", "Clockwise (270°)"),
+                    ("inverted", "Flipped (180°)"),
+                ]:
+                    rot_combo.append(rval, rlbl)
+                rot_combo.set_active_id(mon["rotation"])
+
+                def _on_rot_changed(cb: Gtk.ComboBoxText, out_name: str = name) -> None:
+                    rot = cb.get_active_id()
+                    if rot:
+                        _run_xrandr(["--output", out_name, "--rotate", rot])
+
+                rot_combo.connect("changed", _on_rot_changed)
+
+                rot_row = Gtk.ListBoxRow()
+                rot_row.set_activatable(False)
+                roth = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+                rott = Gtk.Label(label="Rotation")
+                rott.set_xalign(0)
+                rott.get_style_context().add_class("row-title")
+                roth.pack_start(rott, True, True, 0)
+                rot_combo.set_valign(Gtk.Align.CENTER)
+                roth.pack_end(rot_combo, False, False, 0)
+                rot_row.add(roth)
+                grp.add_row(rot_row)
+
+                if not mon["primary"] and len(outputs) > 1:
+                    grp.add_row(
+                        ActionRow(
+                            "Primary Display",
+                            "Set as Primary",
+                            lambda out_name=name: (_run_xrandr(["--output", out_name, "--primary"]), GLib.timeout_add(300, lambda: (_rebuild_monitors(), False)[1])),
+                            subtitle="Make this monitor the primary screen for panels and notifications",
+                        )
+                    )
+
+                monitors_container.pack_start(grp, False, False, 0)
+
+            layout_grp = SettingsGroup("Multi-Monitor Arrangement")
+            layout_grp.add_row(
+                ActionRow(
+                    "Arrange & Mirror Displays",
+                    "Open Layout",
+                    lambda: _launch_cinnamon_module("display"),
+                    subtitle="Drag monitors to reposition them or toggle display mirroring",
+                )
+            )
+            monitors_container.pack_start(layout_grp, False, False, 0)
+
+        monitors_container.show_all()
+
+    _rebuild_monitors()
+    display_box.pack_start(monitors_container, False, False, 0)
+
+    # Scaling group
+    scale_group = SettingsGroup("Scaling")
+    scale_combo = Gtk.ComboBoxText()
+    for sval, slbl in [("0", "Auto"), ("1", "100% (Normal)"), ("2", "200% (HiDPI)")]:
+        scale_combo.append(sval, slbl)
+    if iface is not None:
+        scale_combo.set_active_id(str(iface.get_uint("scaling-factor")))
+        updating_scale = {"flag": False}
+
+        def _on_scale_changed(cb: Gtk.ComboBoxText) -> None:
+            if updating_scale["flag"]:
+                return
+            v = cb.get_active_id()
+            if v is not None:
+                iface.set_uint("scaling-factor", int(v))
+
+        def _on_scale_ext(s, k) -> None:
+            updating_scale["flag"] = True
+            scale_combo.set_active_id(str(s.get_uint(k)))
+            updating_scale["flag"] = False
+
+        scale_combo.connect("changed", _on_scale_changed)
+        iface.connect("changed::scaling-factor", _on_scale_ext)
+    else:
+        scale_combo.set_sensitive(False)
+
+    scale_row = Gtk.ListBoxRow()
+    scale_row.set_activatable(False)
+    sh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    stbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    stl = Gtk.Label(label="User Interface Scale")
+    stl.set_xalign(0)
+    stl.get_style_context().add_class("row-title")
+    ssl = Gtk.Label(label="Adjust display scaling for HiDPI screens")
+    ssl.set_xalign(0)
+    ssl.get_style_context().add_class("row-subtitle")
+    stbox.pack_start(stl, False, False, 0)
+    stbox.pack_start(ssl, False, False, 0)
+    sh.pack_start(stbox, True, True, 0)
+    scale_combo.set_valign(Gtk.Align.CENTER)
+    sh.pack_end(scale_combo, False, False, 0)
+    scale_row.add(sh)
+    scale_group.add_row(scale_row)
+
+    scale_group.add_row(
+        SwitchRow(
+            "Enable Fractional Scaling Controls",
+            subtitle="Expose experimental fractional scale steps (125%, 150%, 175%)",
+            settings=disp_cc,
+            key="show-fractional-scaling-controls",
+        )
+    )
+    scale_group.add_row(
+        SwitchRow(
+            "Upscale Fractional Scaling",
+            subtitle="Render at higher resolution and downscale for sharper fractional scaling",
+            settings=iface,
+            key="upscale-fractional-scaling",
+        )
+    )
+    display_box.pack_start(scale_group, False, False, 0)
+
+    # Night Light group
+    nl_group = SettingsGroup("Night Light")
+    nl_master = SwitchRow(
+        "Enable Night Light",
+        subtitle="Shift screen colors warmer at night to reduce eye strain",
+        settings=color_settings,
+        key="night-light-enabled",
+    )
+    nl_temp = SpinRow(
+        "Color Temperature (K)",
+        subtitle="Lower values are warmer (1700K–6500K)",
+        min_val=1700,
+        max_val=6500,
+        step=100,
+        settings=color_settings,
+        key="night-light-temperature",
+    )
+    nl_mode = ComboRow(
+        "Schedule",
+        [
+            ("auto", "Sunset to Sunrise"),
+            ("manual", "Manual Schedule"),
+        ],
+        subtitle="Choose when Night Light turns on automatically",
+        settings=color_settings,
+        key="night-light-schedule-mode",
+    )
+    nl_from = ScaleRow(
+        "Start Time (24h)",
+        min_val=0.0,
+        max_val=23.5,
+        step=0.5,
+        digits=1,
+        settings=color_settings,
+        key="night-light-schedule-from",
+    )
+    nl_to = ScaleRow(
+        "End Time (24h)",
+        min_val=0.0,
+        max_val=23.5,
+        step=0.5,
+        digits=1,
+        settings=color_settings,
+        key="night-light-schedule-to",
+    )
+    nl_group.add_row(nl_master)
+    nl_group.add_row(nl_temp)
+    nl_group.add_row(nl_mode)
+    nl_group.add_row(nl_from)
+    nl_group.add_row(nl_to)
+
+    def _sync_nl_sensitivity(*_a) -> None:
+        on = nl_master.switch.get_active()
+        manual = on and (nl_mode.combo.get_active_id() == "manual")
+        nl_temp.set_sensitive(on)
+        nl_mode.set_sensitive(on)
+        nl_from.set_sensitive(manual)
+        nl_to.set_sensitive(manual)
+
+    nl_master.switch.connect("notify::active", _sync_nl_sensitivity)
+    nl_mode.combo.connect("changed", _sync_nl_sensitivity)
+    _sync_nl_sensitivity()
+    display_box.pack_start(nl_group, False, False, 0)
+
+    # --- 2. Bluetooth, Color, Disks, Graphics Tablet, Keyboard sub-pages ---
+    bt_box = _build_bluetooth_box()
+    color_box = _build_color_box()
+    disks_box = _build_disks_box()
+    tablet_box = _build_tablet_box()
+    shortcuts_subpage = _build_shortcuts_subpage(
+        on_back=lambda: hw_stack.set_visible_child_name("keyboard")
+    )
+    hw_stack.add_named(shortcuts_subpage, "keyboard-shortcuts")
+    kbd_box = _build_keyboard_box(
+        on_open_shortcuts=lambda: hw_stack.set_visible_child_name("keyboard-shortcuts")
+    )
+
+    # Wire Hardware hub -> slide-in sub-pages
+    hw_items = [
+        ("display", "Display", "Resolution, refresh rate, rotation, scaling, and Night Light", "video-display-symbolic", display_box),
+        ("bluetooth", "Bluetooth", "Pair, connect, and manage Bluetooth devices", "bluetooth-active-symbolic", bt_box),
+        ("color", "Color", "Color-managed devices, ICC profiles, and calibration reminders", "preferences-color-symbolic", color_box),
+        ("disks", "Disks", "Storage drives, partitions, free space, and GNOME Disks", "drive-harddisk-symbolic", disks_box),
+        ("tablet", "Graphics Tablet", "Wacom and drawing tablet stylus, pressure, and button mapping", "input-tablet-symbolic", tablet_box),
+        ("keyboard", "Keyboard", "Key repeat, cursor blink, layouts, and keyboard shortcuts", "input-keyboard-symbolic", kbd_box),
+    ]
+    hw_hub = SettingsGroup()
+    for tid, tlabel, tsub, ticon, twidget in hw_items:
+        sub_page = SettingsPage(
+            tlabel,
+            tsub,
+            back_label="Hardware",
+            on_back=lambda: hw_stack.set_visible_child_name("main"),
+        )
+        sub_page.add_group(twidget)
+        hw_stack.add_named(sub_page, tid)
+
+        hw_hub.add_row(
+            NavigationRow(
+                tlabel,
+                lambda name=tid: hw_stack.set_visible_child_name(name),
+                subtitle=tsub,
+                icon_name=ticon,
+            )
+        )
+
+    page.add_group(hw_hub)
+    hw_stack.add_named(page, "main")
+    hw_stack.set_visible_child_name("main")
+    return hw_stack
 
 
 def build_more_page() -> SettingsPage:
@@ -1855,10 +5700,8 @@ def build_more_page() -> SettingsPage:
 
     hardware = SettingsGroup("Hardware & System")
     for title, desc, mod in [
-        ("Display", "Resolution, refresh rate, and multi-monitor layout", "display"),
         ("Sound", "Output devices, input volume, and sound effects", "sound"),
         ("Network", "Wi-Fi, Ethernet, VPN, and proxy settings", "network"),
-        ("Bluetooth", "Pair and manage Bluetooth devices", "bluetooth"),
         ("Power Management", "Sleep timers, lid actions, and battery options", "power"),
     ]:
         hardware.add_row(

@@ -370,9 +370,15 @@ class ActionRow(_BaseRow):
 
 
 class NavigationRow(Gtk.ListBoxRow):
-    """Full-width clickable button row with a chevron that opens a sub-page."""
+    """Full-width clickable button row with optional icon and chevron that opens a sub-page."""
 
-    def __init__(self, title: str, on_click, subtitle: str = "") -> None:
+    def __init__(
+        self,
+        title: str,
+        on_click,
+        subtitle: str = "",
+        icon_name: str = "",
+    ) -> None:
         super().__init__()
         self.set_activatable(False)
         self.get_style_context().add_class("nav-row")
@@ -381,8 +387,14 @@ class NavigationRow(Gtk.ListBoxRow):
         btn.get_style_context().add_class("nav-row-btn")
         btn.connect("clicked", lambda _b: on_click())
 
-        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         hbox.set_valign(Gtk.Align.CENTER)
+
+        if icon_name:
+            icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+            icon.set_pixel_size(20)
+            icon.set_valign(Gtk.Align.CENTER)
+            hbox.pack_start(icon, False, False, 0)
 
         text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         text_box.set_valign(Gtk.Align.CENTER)

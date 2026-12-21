@@ -214,6 +214,55 @@ list.settings-card row:last-child {
     margin-top: 4px;
 }
 
+/* Theme thumbnail chooser (Advanced Theme Settings) */
+.theme-grid-card {
+    padding: 14px 16px;
+    border-radius: 12px;
+    border: 1px solid @borders;
+    background-image: none;
+    background-color: @theme_base_color;
+    box-shadow: 0 1px 2px alpha(black, 0.05);
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.theme-grid-card:hover {
+    border-color: @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.06);
+}
+
+.theme-card-category {
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.theme-card-active {
+    font-size: 12px;
+    opacity: 0.72;
+}
+
+.theme-popover-tile {
+    padding: 8px;
+    border-radius: 10px;
+    border: 2px solid transparent;
+    background-image: none;
+    background-color: transparent;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.theme-popover-tile:hover {
+    background-color: alpha(@theme_fg_color, 0.06);
+}
+
+.theme-popover-tile:checked {
+    border-color: @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.14);
+}
+
+.theme-tile-label {
+    font-size: 12px;
+    font-weight: 500;
+}
+
 /* Background picker (GNOME Settings style) */
 .group-header-btn {
     border: none;
