@@ -889,6 +889,12 @@ def _launch_cinnamon_module(module: str) -> None:
 
 _WP_THUMB_CACHE = Path(GLib.get_user_cache_dir()) / "cinnamon-settings-gtk3" / "wp-thumbs"
 _WP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+try:
+    from PIL import Image as _PILImage, ImageDraw as _PILImageDraw, ImageOps as _PILImageOps  # type: ignore[import-untyped]
+    _HAS_PIL = True
+except Exception:
+    _PILImage = _PILImageDraw = _PILImageOps = None
+    _HAS_PIL = False
 
 
 def _pil_to_pixbuf(im) -> GdkPixbuf.Pixbuf:
@@ -912,29 +918,28 @@ def _load_cached_wallpaper_pixbuf(wp_path: Path, width: int = 168, height: int =
         key = hashlib.md5(f"{wp_path}:{st.st_mtime_ns}:{width}x{height}".encode()).hexdigest()
         cache_file = _WP_THUMB_CACHE / f"{key}.png"
 
-        try:
-            from PIL import Image, ImageDraw, ImageOps  # type: ignore[import-untyped]
+        if _HAS_PIL:
+            try:
+                if cache_file.is_file():
+                    with _PILImage.open(cache_file) as cim:
+                        return _pil_to_pixbuf(cim)
 
-            if cache_file.is_file():
-                with Image.open(cache_file) as cim:
-                    return _pil_to_pixbuf(cim)
-
-            with Image.open(wp_path) as im:
-                try:
-                    im.draft("RGB", (width * 2, height * 2))
-                except Exception:
-                    pass
-                im = im.convert("RGBA")
-                im = ImageOps.fit(im, (width, height), method=Image.Resampling.BILINEAR)
-                mask = Image.new("L", (width, height), 0)
-                draw = ImageDraw.Draw(mask)
-                draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=int(radius), fill=255)
-                im.putalpha(mask)
-                _WP_THUMB_CACHE.mkdir(parents=True, exist_ok=True)
-                im.save(cache_file, "PNG", compress_level=1)
-                return _pil_to_pixbuf(im)
-        except Exception:
-            pass
+                with _PILImage.open(wp_path) as im:
+                    try:
+                        im.draft("RGB", (width * 2, height * 2))
+                    except Exception:
+                        pass
+                    im = im.convert("RGBA")
+                    im = _PILImageOps.fit(im, (width, height), method=_PILImage.Resampling.BILINEAR)
+                    mask = _PILImage.new("L", (width, height), 0)
+                    draw = _PILImageDraw.Draw(mask)
+                    draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=int(radius), fill=255)
+                    im.putalpha(mask)
+                    _WP_THUMB_CACHE.mkdir(parents=True, exist_ok=True)
+                    im.save(cache_file, "PNG", compress_level=1)
+                    return _pil_to_pixbuf(im)
+            except Exception:
+                pass
 
         if cache_file.is_file():
             return GdkPixbuf.Pixbuf.new_from_file(str(cache_file))
@@ -1670,55 +1675,75 @@ def build_appearance_page() -> Gtk.Widget:
 
         return overlay, resolved, tile_btn, check_badge
 
-    # Custom pictures section (shown only when user has added pictures)
-    custom_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-    custom_section.set_no_show_all(True)
+    # Unified scrollable 3-column wallpaper grid (user pictures first, system wallpapers at the bottom)
+    wp_scroll = Gtk.ScrolledWindow()
+    wp_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    wp_scroll.set_overlay_scrolling(False)
+    wp_scroll.get_style_context().add_class("wallpaper-scroll")
+    wp_scroll.set_min_content_height(368)
+    wp_scroll.set_max_content_height(368)
 
-    custom_scroll = Gtk.ScrolledWindow()
-    custom_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    custom_scroll.set_overlay_scrolling(False)
-    custom_scroll.get_style_context().add_class("wallpaper-scroll")
-    custom_scroll.set_propagate_natural_height(True)
-    custom_scroll.set_max_content_height(368)
+    wp_flow = Gtk.FlowBox()
+    wp_flow.set_valign(Gtk.Align.START)
+    wp_flow.set_min_children_per_line(3)
+    wp_flow.set_max_children_per_line(3)
+    wp_flow.set_homogeneous(True)
+    wp_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+    wp_flow.set_row_spacing(10)
+    wp_flow.set_column_spacing(10)
+    wp_scroll.add(wp_flow)
+    wp_card_box.pack_start(wp_scroll, False, False, 0)
 
-    custom_flow = Gtk.FlowBox()
-    custom_flow.set_valign(Gtk.Align.START)
-    custom_flow.set_min_children_per_line(3)
-    custom_flow.set_max_children_per_line(3)
-    custom_flow.set_homogeneous(True)
-    custom_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-    custom_flow.set_row_spacing(10)
-    custom_flow.set_column_spacing(10)
-    custom_scroll.add(custom_flow)
-    custom_section.pack_start(custom_scroll, False, False, 0)
+    wp_build_gen = {"id": 0}
 
-    custom_divider = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-    custom_divider.get_style_context().add_class("wallpaper-divider")
-    custom_section.pack_start(custom_divider, False, False, 0)
-    wp_card_box.pack_start(custom_section, False, False, 0)
-
-    def _rebuild_custom_grid() -> None:
+    def _rebuild_wallpaper_grid() -> None:
+        wp_build_gen["id"] += 1
+        gen = wp_build_gen["id"]
         custom_tiles.clear()
-        for child in custom_flow.get_children():
-            custom_flow.remove(child)
+        system_tiles.clear()
+        for child in wp_flow.get_children():
+            wp_flow.remove(child)
 
-        custom_wps = _discover_custom_wallpapers()
-        for wp_path in custom_wps:
-            res = _make_wallpaper_tile(wp_path, removable=True)
-            if res is None:
-                continue
-            overlay, resolved, tile_btn, check_badge = res
-            custom_flow.add(overlay)
-            custom_tiles.append((resolved, tile_btn, check_badge))
+        # User-added pictures first (top), system wallpapers underneath (bottom)
+        queue: list[tuple[Path, bool]] = [
+            (p, True) for p in _discover_custom_wallpapers()
+        ] + [
+            (p, False) for p in system_wallpapers
+        ]
 
-        has_custom = bool(custom_tiles)
-        if has_custom:
-            rows = min(3, math.ceil(len(custom_tiles) / 3))
-            custom_scroll.set_min_content_height(rows * 116 + max(0, rows - 1) * 10)
-            custom_scroll.show_all()
-            custom_divider.set_visible(bool(system_wallpapers))
-        custom_section.set_visible(has_custom)
-        _sync_wallpaper_selection()
+        def _append_batch(start_idx: int, batch_size: int) -> None:
+            for wp_path, removable in queue[start_idx : start_idx + batch_size]:
+                res = _make_wallpaper_tile(wp_path, removable=removable)
+                if res is None:
+                    continue
+                overlay, resolved, tile_btn, check_badge = res
+                wp_flow.add(overlay)
+                overlay.show_all()
+                if removable:
+                    custom_tiles.append((resolved, tile_btn, check_badge))
+                else:
+                    system_tiles.append((resolved, tile_btn, check_badge))
+            _sync_wallpaper_selection()
+
+        # Immediately populate the first 18 tiles (6 rows) so the window paints instantaneously
+        initial = 18
+        _append_batch(0, initial)
+
+        # Progressively append remaining tiles in small batches after the window is interactive
+        idx_box = {"pos": initial}
+
+        def _pump_remaining() -> bool:
+            if wp_build_gen["id"] != gen:
+                return False
+            pos = idx_box["pos"]
+            if pos >= len(queue):
+                return False
+            _append_batch(pos, 12)
+            idx_box["pos"] = pos + 12
+            return idx_box["pos"] < len(queue)
+
+        if len(queue) > initial:
+            GLib.timeout_add(25, _pump_remaining)
 
     def _on_remove_custom(wp_path: Path) -> None:
         resolved = _norm_path(wp_path)
@@ -1736,7 +1761,7 @@ def build_appearance_page() -> Gtk.Widget:
             if fallback is not None:
                 bg_settings.set_string("picture-uri", fallback.as_uri())
 
-        _rebuild_custom_grid()
+        _rebuild_wallpaper_grid()
 
     def _on_add_picture(_btn: Gtk.Button) -> None:
         parent = page.get_toplevel()
@@ -1772,40 +1797,11 @@ def build_appearance_page() -> Gtk.Widget:
         if added_paths:
             if bg_settings:
                 bg_settings.set_string("picture-uri", added_paths[0].as_uri())
-            _rebuild_custom_grid()
+            _rebuild_wallpaper_grid()
 
     add_pic_btn.connect("clicked", _on_add_picture)
 
-    # System wallpapers scrollable 3-column grid
-    if system_wallpapers:
-        sys_scroll = Gtk.ScrolledWindow()
-        sys_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sys_scroll.set_overlay_scrolling(False)
-        sys_scroll.get_style_context().add_class("wallpaper-scroll")
-        sys_scroll.set_min_content_height(368)
-        sys_scroll.set_max_content_height(368)
-
-        sys_flow = Gtk.FlowBox()
-        sys_flow.set_valign(Gtk.Align.START)
-        sys_flow.set_min_children_per_line(3)
-        sys_flow.set_max_children_per_line(3)
-        sys_flow.set_homogeneous(True)
-        sys_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-        sys_flow.set_row_spacing(10)
-        sys_flow.set_column_spacing(10)
-
-        for wp_path in system_wallpapers:
-            res = _make_wallpaper_tile(wp_path, removable=False)
-            if res is None:
-                continue
-            overlay, resolved, tile_btn, check_badge = res
-            sys_flow.add(overlay)
-            system_tiles.append((resolved, tile_btn, check_badge))
-
-        sys_scroll.add(sys_flow)
-        wp_card_box.pack_start(sys_scroll, False, False, 0)
-
-    _rebuild_custom_grid()
+    _rebuild_wallpaper_grid()
     if bg_settings:
         bg_settings.connect("changed::picture-uri", lambda *_a: _sync_wallpaper_selection())
 

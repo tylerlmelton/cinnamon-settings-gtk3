@@ -10,13 +10,14 @@ TOOL="/tmp/appimagetool-x86_64.AppImage"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/share/cinnamon-settings-gtk3" "$DIST_DIR"
 
-# Copy application files
+# Copy application files and pre-compile bytecode so read-only AppImage launches faster
 cp "$PROJECT_DIR/main.py" \
    "$PROJECT_DIR/pages.py" \
    "$PROJECT_DIR/widgets.py" \
    "$PROJECT_DIR/spices.py" \
    "$PROJECT_DIR/style.css" \
    "$APPDIR/usr/share/cinnamon-settings-gtk3/"
+python3 -m compileall -q "$APPDIR/usr/share/cinnamon-settings-gtk3"
 
 # Create AppRun
 cat > "$APPDIR/AppRun" <<'EOF'
