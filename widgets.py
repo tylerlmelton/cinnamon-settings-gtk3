@@ -35,6 +35,7 @@ class SettingsPage(Gtk.ScrolledWindow):
         subtitle: str = "",
         back_label: str = "",
         on_back=None,
+        expand_content: bool = False,
     ) -> None:
         super().__init__()
         self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -42,7 +43,7 @@ class SettingsPage(Gtk.ScrolledWindow):
         self.set_vexpand(True)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_halign(Gtk.Align.FILL if expand_content else Gtk.Align.CENTER)
         outer.set_hexpand(True)
 
         self._container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
@@ -51,7 +52,7 @@ class SettingsPage(Gtk.ScrolledWindow):
         self._container.set_margin_bottom(32)
         self._container.set_margin_start(28)
         self._container.set_margin_end(28)
-        outer.pack_start(self._container, False, False, 0)
+        outer.pack_start(self._container, expand_content, expand_content, 0)
 
         header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         if back_label and on_back is not None:
@@ -249,15 +250,37 @@ class ScaleRow(_BaseRow):
         self.set_suffix(self.scale)
 
         if settings and key and has_key(settings, key):
-            adj.set_value(settings.get_double(key))
+            schema = settings.get_property("settings-schema")
+            vtype = schema.get_key(key).get_value_type().dup_string() if schema else "d"
+
+            def _read_val() -> float:
+                if vtype == "i":
+                    return float(settings.get_int(key))
+                if vtype == "u":
+                    return float(settings.get_uint(key))
+                return settings.get_double(key)
+
+            def _write_val(val: float) -> None:
+                if vtype == "i":
+                    iv = int(round(val))
+                    if settings.get_int(key) != iv:
+                        settings.set_int(key, iv)
+                elif vtype == "u":
+                    uv = max(0, int(round(val)))
+                    if settings.get_uint(key) != uv:
+                        settings.set_uint(key, uv)
+                else:
+                    dv = round(val, digits)
+                    if abs(settings.get_double(key) - dv) > 1e-4:
+                        settings.set_double(key, dv)
+
+            adj.set_value(_read_val())
 
             def on_changed(a: Gtk.Adjustment) -> None:
-                val = round(a.get_value(), digits)
-                if abs(settings.get_double(key) - val) > 1e-4:
-                    settings.set_double(key, val)
+                _write_val(a.get_value())
 
-            def on_external(s: Gio.Settings, k: str) -> None:
-                val = s.get_double(k)
+            def on_external(_s: Gio.Settings, _k: str) -> None:
+                val = _read_val()
                 if abs(adj.get_value() - val) > 1e-4:
                     adj.set_value(val)
 

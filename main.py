@@ -15,26 +15,29 @@ from gi.repository import Gdk, Gio, GLib, Gtk
 
 from pages import (
     build_accessibility_page,
+    build_administration_page,
     build_appearance_page,
     build_clock_page,
     build_hardware_page,
     build_more_page,
     build_preferences_page,
     build_privacy_page,
+    build_system_info_page,
     build_windows_page,
 )
 from spices import build_spices_page
 
 NAV_ITEMS = [
-    ("appearance", "Appearance", "preferences-desktop-theme-symbolic", build_appearance_page, "theme icon font cursor pointer wallpaper background slideshow scale animation effects contrast mint-y mint-l mint-x"),
+    ("appearance", "Appearance", "applications-graphics-symbolic", build_appearance_page, "theme icon font cursor pointer wallpaper background slideshow scale animation effects contrast mint-y mint-l mint-x"),
     ("preferences", "Preferences", "preferences-system-symbolic", build_preferences_page, "preferences desktop icons computer home trash volumes network general compositor fullscreen timer logout shutdown memory limit gestures swipe pinch tap touchpad language locale region input method fcitx ibus unicode notifications alert banner popup panel autohide height preferred default applications browser mail music video photos screensaver lock screen idle delay startup autostart boot"),
-    ("windows", "Windows & Workspaces", "preferences-system-windows-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop hotcorner corner expo scale overview"),
-    ("hardware", "Hardware", "video-display-symbolic", build_hardware_page, "hardware display monitor resolution refresh rotation scaling hidpi fractional night light bluetooth pair wireless headphones color icc profile calibration disks storage drive ssd nvme partition wacom tablet stylus keyboard typing repeat shortcuts layouts numlock"),
+    ("windows", "Windows & Workspaces", "view-grid-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop hotcorner corner expo scale overview"),
+    ("hardware", "Hardware", "video-display-symbolic", build_hardware_page, "hardware display monitor resolution refresh rotation scaling hidpi fractional night light bluetooth pair wireless headphones color icc profile calibration disks storage drive ssd nvme partition wacom tablet stylus keyboard typing repeat shortcuts layouts numlock mouse touchpad pointer speed scroll tap click network wifi ethernet vpn proxy power battery sleep suspend hibernate lid brightness dimming printer cups queue print sound audio volume microphone speakers mute thunderbolt bolt dock"),
     ("spices", "Spices", "application-x-addon-symbolic", build_spices_page, "spices actions applets desklets extensions nemo context menu plugins download install"),
     ("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", build_accessibility_page, "accessibility universal access zoom magnifier screen reader orca keyboard sticky slow bounce keys mouse hover dwell click"),
     ("privacy", "Privacy", "preferences-system-privacy-symbolic", build_privacy_page, "recent files trash temp cleanup history internet connectivity check portal"),
     ("clock", "Date & Time", "preferences-system-time-symbolic", build_clock_page, "date time clock timezone ntp 24h seconds calendar week"),
-    ("more", "More Settings", "view-more-symbolic", build_more_page, "sound network power"),
+    ("administration", "Administration", "security-high-symbolic", build_administration_page, "administration admin users groups login window lightdm firewall gufw fingerprint driver manager software sources ppa synaptic grub boot"),
+    ("system-info", "System Information", "dialog-information-symbolic", build_system_info_page, "system information info about mintreport os kernel cpu memory ram gpu graphics hardware report storage disks"),
 ]
 
 
@@ -137,6 +140,11 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
 
         self.show_all()
 
+        # Ensure all hub pages (Appearance, Preferences, Hardware) start on "main"
+        for widget in self._page_widgets.values():
+            if isinstance(widget, Gtk.Stack) and widget.get_child_by_name("main") is not None:
+                widget.set_visible_child_name("main")
+
         # Select first item (Appearance) and start scrolled to the very top
         first_row = self._listbox.get_row_at_index(0)
         if first_row is not None:
@@ -224,8 +232,18 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
         if row is not None:
             page_id = getattr(row, "page_id", None)
             if page_id:
-                self._stack.set_visible_child_name(page_id)
                 widget = self._page_widgets.get(page_id)
+                if (
+                    not self._navigating_history
+                    and isinstance(widget, Gtk.Stack)
+                    and widget.get_child_by_name("main") is not None
+                ):
+                    self._navigating_history = True
+                    try:
+                        widget.set_visible_child_name("main")
+                    finally:
+                        self._navigating_history = False
+                self._stack.set_visible_child_name(page_id)
                 sub_name = widget.get_visible_child_name() if isinstance(widget, Gtk.Stack) else None
                 self._record_history(page_id, sub_name)
 
