@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import colorsys
+import concurrent.futures
 import datetime
+import hashlib
 import json
 import math
 import re
@@ -885,6 +887,80 @@ def _launch_cinnamon_module(module: str) -> None:
         pass
 
 
+_WP_THUMB_CACHE = Path(GLib.get_user_cache_dir()) / "cinnamon-settings-gtk3" / "wp-thumbs"
+_WP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+
+
+def _pil_to_pixbuf(im) -> GdkPixbuf.Pixbuf:
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    return GdkPixbuf.Pixbuf.new_from_bytes(
+        GLib.Bytes.new(rgba.tobytes()),
+        GdkPixbuf.Colorspace.RGB,
+        True,
+        8,
+        w,
+        h,
+        w * 4,
+    )
+
+
+def _load_cached_wallpaper_pixbuf(wp_path: Path, width: int = 168, height: int = 104, radius: float = 8.0) -> GdkPixbuf.Pixbuf | None:
+    """Load rounded wallpaper thumbnail from disk cache or generate + cache it (bypassing Glycin via Pillow)."""
+    try:
+        st = wp_path.stat()
+        key = hashlib.md5(f"{wp_path}:{st.st_mtime_ns}:{width}x{height}".encode()).hexdigest()
+        cache_file = _WP_THUMB_CACHE / f"{key}.png"
+
+        try:
+            from PIL import Image, ImageDraw, ImageOps  # type: ignore[import-untyped]
+
+            if cache_file.is_file():
+                with Image.open(cache_file) as cim:
+                    return _pil_to_pixbuf(cim)
+
+            with Image.open(wp_path) as im:
+                try:
+                    im.draft("RGB", (width * 2, height * 2))
+                except Exception:
+                    pass
+                im = im.convert("RGBA")
+                im = ImageOps.fit(im, (width, height), method=Image.Resampling.BILINEAR)
+                mask = Image.new("L", (width, height), 0)
+                draw = ImageDraw.Draw(mask)
+                draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=int(radius), fill=255)
+                im.putalpha(mask)
+                _WP_THUMB_CACHE.mkdir(parents=True, exist_ok=True)
+                im.save(cache_file, "PNG", compress_level=1)
+                return _pil_to_pixbuf(im)
+        except Exception:
+            pass
+
+        if cache_file.is_file():
+            return GdkPixbuf.Pixbuf.new_from_file(str(cache_file))
+        pb = _load_rounded_cover_pixbuf(wp_path, width, height, radius=radius)
+        if pb is not None:
+            _WP_THUMB_CACHE.mkdir(parents=True, exist_ok=True)
+            pb.savev(str(cache_file), "png", [], [])
+        return pb
+    except Exception:
+        return _load_rounded_cover_pixbuf(wp_path, width, height, radius=radius)
+
+
+def _make_wallpaper_tile_image(wp_path: Path) -> Gtk.Image:
+    """Return a Gtk.Image immediately and populate its thumbnail asynchronously."""
+    img = Gtk.Image()
+    img.set_size_request(168, 104)
+
+    def _worker() -> None:
+        pb = _load_cached_wallpaper_pixbuf(wp_path, 168, 104, radius=8.0)
+        if pb is not None:
+            GLib.idle_add(lambda p=pb: (img.set_from_pixbuf(p), False)[1])
+
+    _WP_EXECUTOR.submit(_worker)
+    return img
+
+
 def _load_cinnamon_styles() -> dict[str, dict[str, list[dict[str, str]]]]:
     """Load official Cinnamon style definitions from /usr/share/cinnamon/styles.d/."""
     styles: dict[str, dict[str, list[dict[str, str]]]] = {}
@@ -1551,17 +1627,13 @@ def build_appearance_page() -> Gtk.Widget:
             _sync_wallpaper_selection()
 
     def _make_wallpaper_tile(wp_path: Path, removable: bool) -> tuple[Gtk.Widget, Path, Gtk.Button, Gtk.Widget] | None:
-        pb = _load_rounded_cover_pixbuf(wp_path, 168, 104, radius=8.0)
-        if pb is None:
-            return None
-
         resolved = _norm_path(wp_path) or wp_path
         overlay = Gtk.Overlay()
 
         tile_btn = Gtk.Button()
         tile_btn.set_tooltip_text(wp_path.name)
         tile_btn.get_style_context().add_class("wallpaper-tile-btn")
-        tile_btn.add(Gtk.Image.new_from_pixbuf(pb))
+        tile_btn.add(_make_wallpaper_tile_image(wp_path))
         tile_btn.connect("clicked", lambda _b, p=wp_path: _select_wallpaper(p))
         overlay.add(tile_btn)
 
@@ -1604,6 +1676,8 @@ def build_appearance_page() -> Gtk.Widget:
 
     custom_scroll = Gtk.ScrolledWindow()
     custom_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    custom_scroll.set_overlay_scrolling(False)
+    custom_scroll.get_style_context().add_class("wallpaper-scroll")
     custom_scroll.set_propagate_natural_height(True)
     custom_scroll.set_max_content_height(368)
 
@@ -1706,6 +1780,8 @@ def build_appearance_page() -> Gtk.Widget:
     if system_wallpapers:
         sys_scroll = Gtk.ScrolledWindow()
         sys_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sys_scroll.set_overlay_scrolling(False)
+        sys_scroll.get_style_context().add_class("wallpaper-scroll")
         sys_scroll.set_min_content_height(368)
         sys_scroll.set_max_content_height(368)
 
@@ -8136,66 +8212,73 @@ def build_hardware_page() -> Gtk.Stack:
     _sync_nl_sensitivity()
     display_box.pack_start(nl_group, False, False, 0)
 
-    # --- 2. Bluetooth, Color, Disks, Graphics Tablet, Keyboard sub-pages ---
-    bt_box = _build_bluetooth_box()
-    color_box = _build_color_box()
-    disks_box = _build_disks_box()
-    tablet_box = _build_tablet_box()
-    shortcuts_subpage = _build_shortcuts_subpage(
-        on_back=lambda: hw_stack.set_visible_child_name("keyboard")
-    )
-    hw_stack.add_named(shortcuts_subpage, "keyboard-shortcuts")
-    layouts_subpage = _build_keyboard_layouts_subpage(
-        on_back=lambda: hw_stack.set_visible_child_name("keyboard")
-    )
-    hw_stack.add_named(layouts_subpage, "keyboard-layouts")
-    xkb_subpage = _build_xkb_options_subpage(
-        on_back=lambda: hw_stack.set_visible_child_name("keyboard")
-    )
-    hw_stack.add_named(xkb_subpage, "keyboard-xkb")
-    kbd_box = _build_keyboard_box(
-        on_open_shortcuts=lambda: hw_stack.set_visible_child_name("keyboard-shortcuts"),
-        on_open_layouts=lambda: hw_stack.set_visible_child_name("keyboard-layouts"),
-        on_open_xkb=lambda: hw_stack.set_visible_child_name("keyboard-xkb"),
-    )
+    # --- Lazy sub-page builders for Hardware (instant Hardware hub opening) ---
+    def _build_display_box() -> Gtk.Box:
+        return display_box
 
-    mouse_box = _build_mouse_touchpad_box()
-    net_box = _build_network_box()
-    pwr_box = _build_power_box()
-    printers_box = _build_printers_box()
-    sound_box = _build_sound_box()
-    tb_box = _build_thunderbolt_box()
+    hw_built: set[str] = set()
 
-    # Wire Hardware hub -> slide-in sub-pages
+    def _open_hw_subpage(tid: str, tlabel: str, tsub: str, builder_fn) -> None:
+        if tid not in hw_built:
+            hw_built.add(tid)
+            if tid == "keyboard":
+                shortcuts_subpage = _build_shortcuts_subpage(
+                    on_back=lambda: hw_stack.set_visible_child_name("keyboard")
+                )
+                hw_stack.add_named(shortcuts_subpage, "keyboard-shortcuts")
+                layouts_subpage = _build_keyboard_layouts_subpage(
+                    on_back=lambda: hw_stack.set_visible_child_name("keyboard")
+                )
+                hw_stack.add_named(layouts_subpage, "keyboard-layouts")
+                xkb_subpage = _build_xkb_options_subpage(
+                    on_back=lambda: hw_stack.set_visible_child_name("keyboard")
+                )
+                hw_stack.add_named(xkb_subpage, "keyboard-xkb")
+                shortcuts_subpage.show_all()
+                layouts_subpage.show_all()
+                xkb_subpage.show_all()
+            sub_page = SettingsPage(
+                tlabel,
+                tsub,
+                back_label="Hardware",
+                on_back=lambda: hw_stack.set_visible_child_name("main"),
+            )
+            sub_page.add_group(builder_fn())
+            sub_page.show_all()
+            hw_stack.add_named(sub_page, tid)
+        hw_stack.set_visible_child_name(tid)
+
+    # Wire Hardware hub -> lazy slide-in sub-pages
     hw_items = [
-        ("display", "Display", "Resolution, refresh rate, rotation, scaling, and Night Light", "video-display-symbolic", display_box),
-        ("bluetooth", "Bluetooth", "Pair, connect, and manage Bluetooth devices", "bluetooth-active-symbolic", bt_box),
-        ("color", "Color", "Color-managed devices, ICC profiles, and calibration reminders", "preferences-color-symbolic", color_box),
-        ("disks", "Disks", "Storage drives, partitions, free space, and GNOME Disks", "drive-harddisk-symbolic", disks_box),
-        ("tablet", "Graphics Tablet", "Wacom and drawing tablet stylus, pressure, and button mapping", "input-tablet-symbolic", tablet_box),
-        ("keyboard", "Keyboard", "Key repeat, cursor blink, layouts, and keyboard shortcuts", "input-keyboard-symbolic", kbd_box),
-        ("mouse", "Mouse & Touchpad", "Pointer speed, acceleration, scrolling, tap-to-click, and gestures", "input-mouse-symbolic", mouse_box),
-        ("network", "Network", "Wi-Fi, wired connections, VPN, and network proxy", "network-wireless-symbolic", net_box),
-        ("power", "Power Management", "Power mode, sleep timers, lid actions, and screen dimming", "battery-good-symbolic", pwr_box),
-        ("printers", "Printers", "Manage CUPS printers, default printer, test pages, and print queue", "printer-symbolic", printers_box),
-        ("sound", "Sound", "Output and input devices, app volumes, and desktop sound effects", "audio-volume-high-symbolic", sound_box),
-        ("thunderbolt", "Thunderbolt", "Authorize and manage Thunderbolt controllers and devices", "thunderbolt-symbolic", tb_box),
+        ("display", "Display", "Resolution, refresh rate, rotation, scaling, and Night Light", "video-display-symbolic", _build_display_box),
+        ("bluetooth", "Bluetooth", "Pair, connect, and manage Bluetooth devices", "bluetooth-active-symbolic", _build_bluetooth_box),
+        ("color", "Color", "Color-managed devices, ICC profiles, and calibration reminders", "preferences-color-symbolic", _build_color_box),
+        ("disks", "Disks", "Storage drives, partitions, free space, and GNOME Disks", "drive-harddisk-symbolic", _build_disks_box),
+        ("tablet", "Graphics Tablet", "Wacom and drawing tablet stylus, pressure, and button mapping", "input-tablet-symbolic", _build_tablet_box),
+        (
+            "keyboard",
+            "Keyboard",
+            "Key repeat, cursor blink, layouts, and keyboard shortcuts",
+            "input-keyboard-symbolic",
+            lambda: _build_keyboard_box(
+                on_open_shortcuts=lambda: hw_stack.set_visible_child_name("keyboard-shortcuts"),
+                on_open_layouts=lambda: hw_stack.set_visible_child_name("keyboard-layouts"),
+                on_open_xkb=lambda: hw_stack.set_visible_child_name("keyboard-xkb"),
+            ),
+        ),
+        ("mouse", "Mouse & Touchpad", "Pointer speed, acceleration, scrolling, tap-to-click, and gestures", "input-mouse-symbolic", _build_mouse_touchpad_box),
+        ("network", "Network", "Wi-Fi, wired connections, VPN, and network proxy", "network-wireless-symbolic", _build_network_box),
+        ("power", "Power Management", "Power mode, sleep timers, lid actions, and screen dimming", "battery-good-symbolic", _build_power_box),
+        ("printers", "Printers", "Manage CUPS printers, default printer, test pages, and print queue", "printer-symbolic", _build_printers_box),
+        ("sound", "Sound", "Output and input devices, app volumes, and desktop sound effects", "audio-volume-high-symbolic", _build_sound_box),
+        ("thunderbolt", "Thunderbolt", "Authorize and manage Thunderbolt controllers and devices", "thunderbolt-symbolic", _build_thunderbolt_box),
     ]
     hw_hub = SettingsGroup()
-    for tid, tlabel, tsub, ticon, twidget in hw_items:
-        sub_page = SettingsPage(
-            tlabel,
-            tsub,
-            back_label="Hardware",
-            on_back=lambda: hw_stack.set_visible_child_name("main"),
-        )
-        sub_page.add_group(twidget)
-        hw_stack.add_named(sub_page, tid)
-
+    for tid, tlabel, tsub, ticon, builder_fn in hw_items:
         hw_hub.add_row(
             NavigationRow(
                 tlabel,
-                lambda name=tid: hw_stack.set_visible_child_name(name),
+                lambda name=tid, lbl=tlabel, sub=tsub, fn=builder_fn: _open_hw_subpage(name, lbl, sub, fn),
                 subtitle=tsub,
                 icon_name=ticon,
             )

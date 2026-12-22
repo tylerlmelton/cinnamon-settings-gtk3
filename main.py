@@ -45,24 +45,15 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app, title="System Settings")
         self.set_default_size(980, 680)
+        self.set_icon_name("preferences-system")
         self.get_style_context().add_class("cinnamon-settings-window")
 
         # Header bar
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
-        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title_lbl = Gtk.Label(label="System Settings")
         title_lbl.get_style_context().add_class("sidebar-title")
-        badge = Gtk.Label(label="GTK3")
-        badge.get_style_context().add_class("status-badge")
-        title_box.pack_start(title_lbl, False, False, 0)
-        title_box.pack_start(badge, False, False, 0)
-        header.set_custom_title(title_box)
-
-        legacy_btn = Gtk.Button(label="Classic Settings")
-        legacy_btn.set_tooltip_text("Open original cinnamon-settings")
-        legacy_btn.connect("clicked", self._on_open_classic)
-        header.pack_end(legacy_btn)
+        header.set_custom_title(title_lbl)
         self.set_titlebar(header)
 
         # Main horizontal layout: sidebar + stack
@@ -98,25 +89,17 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
         self._stack.set_transition_duration(140)
         root.pack_start(self._stack, True, True, 0)
 
-        # Populate pages and sidebar rows
+        # Populate sidebar rows (pages are lazy-loaded on first visit for fast startup)
         self._rows: list[tuple[Gtk.ListBoxRow, str, str]] = []
         self._row_by_id: dict[str, Gtk.ListBoxRow] = {}
+        self._builders: dict[str, callable] = {}
         self._page_widgets: dict[str, Gtk.Widget] = {}
         self._history: list[tuple[str, str | None]] = []
         self._history_idx: int = -1
         self._navigating_history: bool = False
 
         for page_id, label, icon_name, builder, keywords in NAV_ITEMS:
-            page_widget = builder()
-            self._stack.add_named(page_widget, page_id)
-            self._page_widgets[page_id] = page_widget
-
-            if isinstance(page_widget, Gtk.Stack):
-                page_widget.connect(
-                    "notify::visible-child-name",
-                    self._on_subpage_changed,
-                    page_id,
-                )
+            self._builders[page_id] = builder
 
             row = Gtk.ListBoxRow()
             row.page_id = page_id  # type: ignore[attr-defined]
@@ -140,11 +123,6 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
 
         self.show_all()
 
-        # Ensure all hub pages (Appearance, Preferences, Hardware) start on "main"
-        for widget in self._page_widgets.values():
-            if isinstance(widget, Gtk.Stack) and widget.get_child_by_name("main") is not None:
-                widget.set_visible_child_name("main")
-
         # Select first item (Appearance) and start scrolled to the very top
         first_row = self._listbox.get_row_at_index(0)
         if first_row is not None:
@@ -164,6 +142,27 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
 
         GLib.idle_add(_scroll_initial_to_top)
 
+    def _ensure_page(self, page_id: str) -> Gtk.Widget | None:
+        widget = self._page_widgets.get(page_id)
+        if widget is not None:
+            return widget
+        builder = self._builders.get(page_id)
+        if builder is None:
+            return None
+        widget = builder()
+        self._stack.add_named(widget, page_id)
+        self._page_widgets[page_id] = widget
+        widget.show_all()
+        if isinstance(widget, Gtk.Stack):
+            if widget.get_child_by_name("main") is not None:
+                widget.set_visible_child_name("main")
+            widget.connect(
+                "notify::visible-child-name",
+                self._on_subpage_changed,
+                page_id,
+            )
+        return widget
+
     def _record_history(self, page_id: str, sub_name: str | None) -> None:
         if self._navigating_history:
             return
@@ -178,13 +177,13 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
     def _navigate_to_entry(self, page_id: str, sub_name: str | None) -> None:
         self._navigating_history = True
         try:
+            widget = self._ensure_page(page_id)
             row = self._row_by_id.get(page_id)
             if row is not None:
                 if not row.get_visible():
                     self._search.set_text("")
                 self._listbox.select_row(row)
             self._stack.set_visible_child_name(page_id)
-            widget = self._page_widgets.get(page_id)
             if sub_name and isinstance(widget, Gtk.Stack):
                 child = widget.get_child_by_name(sub_name)
                 if child is not None and hasattr(child, "ensure_built"):
@@ -232,7 +231,7 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
         if row is not None:
             page_id = getattr(row, "page_id", None)
             if page_id:
-                widget = self._page_widgets.get(page_id)
+                widget = self._ensure_page(page_id)
                 if (
                     not self._navigating_history
                     and isinstance(widget, Gtk.Stack)
