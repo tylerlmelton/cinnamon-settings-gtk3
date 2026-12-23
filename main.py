@@ -27,7 +27,21 @@ from pages import (
 )
 from spices import build_spices_page
 
+HOME_TILES = [
+    ("appearance", "Appearance", "applications-graphics-symbolic", "Themes, backgrounds, fonts, effects"),
+    ("preferences", "Preferences", "preferences-system-symbolic", "Desktop, panel, notifications, gestures, startup"),
+    ("windows", "Windows & Workspaces", "view-grid-symbolic", "Window behavior, tiling, workspaces, hot corners"),
+    ("hardware", "Hardware", "video-display-symbolic", "Display, Bluetooth, network, sound, power, printers"),
+    ("spices", "Spices", "application-x-addon-symbolic", "Actions, applets, desklets, extensions"),
+    ("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", "Zoom, screen reader, typing & mouse aids"),
+    ("privacy", "Privacy", "preferences-system-privacy-symbolic", "Recent files, cleanup, connectivity"),
+    ("clock", "Date & Time", "preferences-system-time-symbolic", "Time zone, network time, clock format"),
+    ("administration", "Administration", "security-high-symbolic", "Users, login window, firewall, drivers, sources"),
+    ("system-info", "System Information", "dialog-information-symbolic", "Device name, OS, hardware, storage, reports"),
+]
+
 NAV_ITEMS = [
+    ("home", "Home", "go-home-symbolic", None, "home overview start"),
     ("appearance", "Appearance", "applications-graphics-symbolic", build_appearance_page, "theme icon font cursor pointer wallpaper background slideshow scale animation effects contrast mint-y mint-l mint-x"),
     ("preferences", "Preferences", "preferences-system-symbolic", build_preferences_page, "preferences desktop icons computer home trash volumes network general compositor fullscreen timer logout shutdown memory limit gestures swipe pinch tap touchpad language locale region input method fcitx ibus unicode notifications alert banner popup panel autohide height preferred default applications browser mail music video photos screensaver lock screen idle delay startup autostart boot"),
     ("windows", "Windows & Workspaces", "view-grid-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop hotcorner corner expo scale overview"),
@@ -106,99 +120,150 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
         self.set_icon_name("preferences-system")
         self.get_style_context().add_class("cinnamon-settings-window")
 
-        # Header bar
+        # Header bar with Home + Back buttons (shown when not on Home)
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         title_lbl = Gtk.Label(label="System Settings")
         title_lbl.get_style_context().add_class("sidebar-title")
         header.set_custom_title(title_lbl)
+
+        nav_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self._back_btn = Gtk.Button()
+        self._back_btn.set_tooltip_text("Back (Alt+Left)")
+        self._back_btn.add(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU))
+        self._back_btn.connect("clicked", lambda _b: self._go_back())
+
+        self._home_btn = Gtk.Button()
+        self._home_btn.set_tooltip_text("Home")
+        self._home_btn.add(Gtk.Image.new_from_icon_name("go-home-symbolic", Gtk.IconSize.MENU))
+        self._home_btn.connect("clicked", lambda _b: self.open_route("home", None))
+
+        nav_box.pack_start(self._back_btn, False, False, 0)
+        nav_box.pack_start(self._home_btn, False, False, 0)
+        header.pack_start(nav_box)
         self.set_titlebar(header)
 
-        # Main horizontal layout: sidebar + stack
-        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        self.add(root)
-
-        # Sidebar
-        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        sidebar.set_size_request(250, -1)
-        sidebar.get_style_context().add_class("settings-sidebar")
-
-        self._search = Gtk.SearchEntry()
-        self._search.set_placeholder_text("Search settings…")
-        self._search.get_style_context().add_class("sidebar-search")
-        self._search.connect("search-changed", self._on_search_changed)
-        sidebar.pack_start(self._search, False, False, 0)
-
-        sidebar_scroll = Gtk.ScrolledWindow()
-        sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-
-        self._listbox = Gtk.ListBox()
-        self._listbox.get_style_context().add_class("sidebar-list")
-        self._listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self._listbox.connect("row-selected", self._on_row_selected)
-        sidebar_scroll.add(self._listbox)
-        sidebar.pack_start(sidebar_scroll, True, True, 0)
-
-        root.pack_start(sidebar, False, False, 0)
-
-        # Content stack
+        # Full-width content stack (no sidebar)
         self._stack = Gtk.Stack()
         self._stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self._stack.set_transition_duration(140)
-        root.pack_start(self._stack, True, True, 0)
+        self.add(self._stack)
 
-        # Populate sidebar rows (pages are lazy-loaded on first visit for fast startup)
-        self._rows: list[tuple[Gtk.ListBoxRow, str, str]] = []
-        self._row_by_id: dict[str, Gtk.ListBoxRow] = {}
+        # Register lazy page builders
         self._builders: dict[str, callable] = {}
         self._page_widgets: dict[str, Gtk.Widget] = {}
         self._history: list[tuple[str, str | None]] = []
         self._history_idx: int = -1
         self._navigating_history: bool = False
 
-        for page_id, label, icon_name, builder, keywords in NAV_ITEMS:
-            self._builders[page_id] = builder
-
-            row = Gtk.ListBoxRow()
-            row.page_id = page_id  # type: ignore[attr-defined]
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
-            icon.set_pixel_size(18)
-            lbl = Gtk.Label(label=label)
-            lbl.set_xalign(0)
-            lbl.get_style_context().add_class("sidebar-row-label")
-            box.pack_start(icon, False, False, 0)
-            box.pack_start(lbl, True, True, 0)
-            row.add(box)
-
-            self._listbox.add(row)
-            self._rows.append((row, label.lower(), keywords.lower()))
-            self._row_by_id[page_id] = row
+        for page_id, _label, _icon_name, builder, _keywords in NAV_ITEMS:
+            if page_id == "home":
+                self._builders[page_id] = self._build_home_page
+            else:
+                self._builders[page_id] = builder
 
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.connect("button-press-event", self._on_button_press)
         self.connect("key-press-event", self._on_key_press)
 
         self.show_all()
+        self.open_route("home", None)
 
-        # Select first item (Appearance) and start scrolled to the very top
-        first_row = self._listbox.get_row_at_index(0)
-        if first_row is not None:
-            self._listbox.select_row(first_row)
-            first_row.grab_focus()
+    def _sync_header_nav(self) -> None:
+        on_home = self._stack.get_visible_child_name() == "home"
+        self._home_btn.set_sensitive(not on_home)
+        self._back_btn.set_sensitive(self._history_idx > 0)
 
-        def _scroll_initial_to_top() -> bool:
-            widget = self._page_widgets.get("appearance")
-            if isinstance(widget, Gtk.Stack):
-                widget.set_visible_child_name("main")
-                main_page = widget.get_child_by_name("main")
-                if isinstance(main_page, Gtk.ScrolledWindow):
-                    main_page.get_vadjustment().set_value(0)
-            elif isinstance(widget, Gtk.ScrolledWindow):
-                widget.get_vadjustment().set_value(0)
-            return False
+    def _build_home_page(self) -> Gtk.ScrolledWindow:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
 
-        GLib.idle_add(_scroll_initial_to_top)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_margin_top(34)
+        outer.set_margin_bottom(36)
+        outer.set_margin_start(32)
+        outer.set_margin_end(32)
+
+        title = Gtk.Label(label="System Settings")
+        title.get_style_context().add_class("home-title")
+        outer.pack_start(title, False, False, 0)
+
+        home_search = Gtk.SearchEntry()
+        home_search.set_placeholder_text("Find a setting…")
+        home_search.set_size_request(380, -1)
+        home_search.set_halign(Gtk.Align.CENTER)
+        home_search.get_style_context().add_class("home-search")
+        outer.pack_start(home_search, False, False, 4)
+
+        flow = Gtk.FlowBox()
+        flow.set_valign(Gtk.Align.START)
+        flow.set_halign(Gtk.Align.CENTER)
+        flow.set_min_children_per_line(3)
+        flow.set_max_children_per_line(5)
+        flow.set_homogeneous(True)
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_row_spacing(12)
+        flow.set_column_spacing(12)
+
+        kw_by_id = {pid: kw.lower() for pid, _l, _i, _b, kw in NAV_ITEMS}
+        tile_entries: list[tuple[Gtk.FlowBoxChild, str, str]] = []
+
+        for pid, tlabel, ticon, tdesc in HOME_TILES:
+            btn = Gtk.Button()
+            btn.set_size_request(175, 128)
+            btn.get_style_context().add_class("home-tile-btn")
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            vb.set_halign(Gtk.Align.CENTER)
+            vb.set_valign(Gtk.Align.CENTER)
+
+            ico = Gtk.Image.new_from_icon_name(ticon, Gtk.IconSize.DIALOG)
+            ico.set_pixel_size(36)
+            ico.get_style_context().add_class("home-tile-icon")
+            vb.pack_start(ico, False, False, 0)
+
+            tl = Gtk.Label(label=tlabel)
+            tl.set_justify(Gtk.Justification.CENTER)
+            tl.get_style_context().add_class("home-tile-title")
+            vb.pack_start(tl, False, False, 0)
+
+            dl = Gtk.Label(label=tdesc)
+            dl.set_justify(Gtk.Justification.CENTER)
+            dl.set_line_wrap(True)
+            dl.set_max_width_chars(22)
+            dl.get_style_context().add_class("home-tile-desc")
+            vb.pack_start(dl, False, False, 0)
+
+            btn.add(vb)
+            btn.connect("clicked", lambda _b, p=pid: self.open_route(p, "main"))
+            flow.add(btn)
+            child = btn.get_parent()
+            if isinstance(child, Gtk.FlowBoxChild):
+                tile_entries.append((child, pid, f"{tlabel} {tdesc} {kw_by_id.get(pid, '')}".lower()))
+
+        def _on_home_search(entry: Gtk.SearchEntry) -> None:
+            q = entry.get_text().strip().lower()
+            for child, _pid, hay in tile_entries:
+                child.set_visible(not q or q in hay)
+
+        def _on_home_activate(entry: Gtk.SearchEntry) -> None:
+            q = entry.get_text().strip().lower()
+            if not q:
+                return
+            for child, pid, _hay in tile_entries:
+                if child.get_visible():
+                    self.open_route(pid, "main")
+                    break
+
+        home_search.connect("search-changed", _on_home_search)
+        home_search.connect("activate", _on_home_activate)
+
+        outer.pack_start(flow, True, True, 8)
+        scroll.add(outer)
+        return scroll
 
     def _ensure_page(self, page_id: str) -> Gtk.Widget | None:
         widget = self._page_widgets.get(page_id)
@@ -226,21 +291,18 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
             return
         entry = (page_id, sub_name)
         if 0 <= self._history_idx < len(self._history) and self._history[self._history_idx] == entry:
+            self._sync_header_nav()
             return
         # Truncate forward history when branching
         del self._history[self._history_idx + 1 :]
         self._history.append(entry)
         self._history_idx = len(self._history) - 1
+        self._sync_header_nav()
 
     def _navigate_to_entry(self, page_id: str, sub_name: str | None) -> None:
         self._navigating_history = True
         try:
             widget = self._ensure_page(page_id)
-            row = self._row_by_id.get(page_id)
-            if row is not None:
-                if not row.get_visible():
-                    self._search.set_text("")
-                self._listbox.select_row(row)
             self._stack.set_visible_child_name(page_id)
             if sub_name and isinstance(widget, Gtk.Stack):
                 child = widget.get_child_by_name(sub_name)
@@ -249,6 +311,7 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
                 widget.set_visible_child_name(sub_name)
         finally:
             self._navigating_history = False
+        self._sync_header_nav()
 
     def _go_back(self) -> bool:
         if self._history_idx > 0:
@@ -285,37 +348,9 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
         if self._stack.get_visible_child_name() == page_id:
             self._record_history(page_id, stack.get_visible_child_name())
 
-    def _on_row_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
-        if row is not None:
-            page_id = getattr(row, "page_id", None)
-            if page_id:
-                widget = self._ensure_page(page_id)
-                if (
-                    not self._navigating_history
-                    and isinstance(widget, Gtk.Stack)
-                    and widget.get_child_by_name("main") is not None
-                ):
-                    self._navigating_history = True
-                    try:
-                        widget.set_visible_child_name("main")
-                    finally:
-                        self._navigating_history = False
-                self._stack.set_visible_child_name(page_id)
-                sub_name = widget.get_visible_child_name() if isinstance(widget, Gtk.Stack) else None
-                self._record_history(page_id, sub_name)
-
     def open_route(self, page_id: str, sub_name: str | None = None) -> None:
-        """Jump directly to a page or sub-page (used by CLI module routing)."""
+        """Jump directly to a page or sub-page (used by Home tiles and CLI routing)."""
         widget = self._ensure_page(page_id)
-        row = self._row_by_id.get(page_id)
-        if row is not None:
-            if not row.get_visible():
-                self._search.set_text("")
-            self._navigating_history = True
-            try:
-                self._listbox.select_row(row)
-            finally:
-                self._navigating_history = False
         self._stack.set_visible_child_name(page_id)
         if sub_name and widget is not None:
             if hasattr(widget, "open_subpage"):
@@ -324,29 +359,6 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
                 widget.set_visible_child_name(sub_name)
         actual_sub = widget.get_visible_child_name() if isinstance(widget, Gtk.Stack) else None
         self._record_history(page_id, actual_sub)
-
-    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        query = entry.get_text().strip().lower()
-        first_visible: Gtk.ListBoxRow | None = None
-        for row, label, keywords in self._rows:
-            matches = not query or query in label or query in keywords
-            row.set_visible(matches)
-            if matches and first_visible is None:
-                first_visible = row
-        selected = self._listbox.get_selected_row()
-        if (selected is None or not selected.get_visible()) and first_visible is not None:
-            self._listbox.select_row(first_visible)
-
-    def _on_open_classic(self, _btn: Gtk.Button) -> None:
-        try:
-            subprocess.Popen(
-                ["cinnamon-settings"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except FileNotFoundError:
-            pass
 
 
 class CinnamonSettingsApp(Gtk.Application):
