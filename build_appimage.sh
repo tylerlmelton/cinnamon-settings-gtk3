@@ -4,7 +4,8 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APPDIR="$PROJECT_DIR/build/AppDir"
 DIST_DIR="$PROJECT_DIR/dist"
-OUT_APPIMAGE="$DIST_DIR/CinnamonSettings-GTK3-x86_64.AppImage"
+VERSION="1.0.1"
+OUT_APPIMAGE="$DIST_DIR/CinnamonSettings-GTK3-${VERSION}-x86_64.AppImage"
 TOOL="/tmp/appimagetool-x86_64.AppImage"
 
 rm -rf "$APPDIR"

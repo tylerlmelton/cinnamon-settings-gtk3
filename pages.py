@@ -8430,6 +8430,7 @@ def build_hardware_page() -> Gtk.Stack:
     nl_mode.combo.connect("changed", _sync_nl_sensitivity)
     _sync_nl_sensitivity()
     display_box.pack_start(nl_group, False, False, 0)
+    display_box.nightlight_widget = nl_group  # type: ignore[attr-defined]
 
     # --- Lazy sub-page builders for Hardware (instant Hardware hub opening) ---
     def _build_display_box() -> Gtk.Box:
@@ -8493,7 +8494,9 @@ def build_hardware_page() -> Gtk.Stack:
         ("thunderbolt", "Thunderbolt", "Authorize and manage Thunderbolt controllers and devices", "thunderbolt-symbolic", _build_thunderbolt_box),
     ]
     hw_hub = SettingsGroup()
+    hw_by_id: dict[str, tuple[str, str, callable]] = {}
     for tid, tlabel, tsub, ticon, builder_fn in hw_items:
+        hw_by_id[tid] = (tlabel, tsub, builder_fn)
         hw_hub.add_row(
             NavigationRow(
                 tlabel,
@@ -8502,6 +8505,27 @@ def build_hardware_page() -> Gtk.Stack:
                 icon_name=ticon,
             )
         )
+
+    def _open_by_id(sub_id: str) -> None:
+        if sub_id == "nightlight":
+            lbl, sub, fn = hw_by_id["display"]
+            _open_hw_subpage("display", lbl, sub, fn)
+            disp_page = hw_stack.get_child_by_name("display")
+            if isinstance(disp_page, Gtk.ScrolledWindow):
+                def _scroll_to_nl() -> bool:
+                    vadj = disp_page.get_vadjustment()
+                    vadj.set_value(max(0.0, vadj.get_upper() - vadj.get_page_size()))
+                    return False
+
+                GLib.idle_add(_scroll_to_nl)
+            return
+        if sub_id in hw_by_id:
+            lbl, sub, fn = hw_by_id[sub_id]
+            _open_hw_subpage(sub_id, lbl, sub, fn)
+        elif hw_stack.get_child_by_name(sub_id) is not None:
+            hw_stack.set_visible_child_name(sub_id)
+
+    hw_stack.open_subpage = _open_by_id  # type: ignore[attr-defined]
 
     page.add_group(hw_hub)
     hw_stack.add_named(page, "main")

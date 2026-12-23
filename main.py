@@ -40,6 +40,64 @@ NAV_ITEMS = [
     ("system-info", "System Information", "dialog-information-symbolic", build_system_info_page, "system information info about mintreport os kernel cpu memory ram gpu graphics hardware report storage disks"),
 ]
 
+# Drop-in CLI routing for `cinnamon-settings <module>` compatibility
+MODULE_ROUTES: dict[str, tuple[str, str | None]] = {
+    # Appearance
+    "appearance": ("appearance", "main"),
+    "themes": ("appearance", "main"),
+    "backgrounds": ("appearance", "main"),
+    "fonts": ("appearance", "main"),
+    "effects": ("appearance", "main"),
+    # Preferences
+    "preferences": ("preferences", "main"),
+    "desktop": ("preferences", "desktop"),
+    "general": ("preferences", "general"),
+    "gestures": ("preferences", "gestures"),
+    "notifications": ("preferences", "notifications"),
+    "panel": ("preferences", "panel"),
+    "default": ("preferences", "preferred"),
+    "screensaver": ("preferences", "screensaver"),
+    "startup": ("preferences", "startup"),
+    # Windows & Workspaces
+    "windows": ("windows", None),
+    "workspaces": ("windows", None),
+    "hotcorner": ("windows", None),
+    "tiling": ("windows", None),
+    # Hardware
+    "hardware": ("hardware", "main"),
+    "display": ("hardware", "display"),
+    "nightlight": ("hardware", "nightlight"),
+    "night-light": ("hardware", "nightlight"),
+    "bluetooth": ("hardware", "bluetooth"),
+    "color": ("hardware", "color"),
+    "disks": ("hardware", "disks"),
+    "wacom": ("hardware", "tablet"),
+    "tablet": ("hardware", "tablet"),
+    "keyboard": ("hardware", "keyboard"),
+    "mouse": ("hardware", "mouse"),
+    "network": ("hardware", "network"),
+    "power": ("hardware", "power"),
+    "printers": ("hardware", "printers"),
+    "sound": ("hardware", "sound"),
+    "thunderbolt": ("hardware", "thunderbolt"),
+    # Spices
+    "spices": ("spices", None),
+    "actions": ("spices", None),
+    "applets": ("spices", None),
+    "desklets": ("spices", None),
+    "extensions": ("spices", None),
+    # Other top-level pages
+    "accessibility": ("accessibility", None),
+    "universal-access": ("accessibility", None),
+    "privacy": ("privacy", None),
+    "calendar": ("clock", None),
+    "datetime": ("clock", None),
+    "admin": ("administration", None),
+    "administration": ("administration", None),
+    "info": ("system-info", None),
+    "system-info": ("system-info", None),
+}
+
 
 class CinnamonSettingsWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
@@ -246,6 +304,27 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
                 sub_name = widget.get_visible_child_name() if isinstance(widget, Gtk.Stack) else None
                 self._record_history(page_id, sub_name)
 
+    def open_route(self, page_id: str, sub_name: str | None = None) -> None:
+        """Jump directly to a page or sub-page (used by CLI module routing)."""
+        widget = self._ensure_page(page_id)
+        row = self._row_by_id.get(page_id)
+        if row is not None:
+            if not row.get_visible():
+                self._search.set_text("")
+            self._navigating_history = True
+            try:
+                self._listbox.select_row(row)
+            finally:
+                self._navigating_history = False
+        self._stack.set_visible_child_name(page_id)
+        if sub_name and widget is not None:
+            if hasattr(widget, "open_subpage"):
+                widget.open_subpage(sub_name)
+            elif isinstance(widget, Gtk.Stack) and widget.get_child_by_name(sub_name) is not None:
+                widget.set_visible_child_name(sub_name)
+        actual_sub = widget.get_visible_child_name() if isinstance(widget, Gtk.Stack) else None
+        self._record_history(page_id, actual_sub)
+
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         query = entry.get_text().strip().lower()
         first_visible: Gtk.ListBoxRow | None = None
@@ -274,7 +353,7 @@ class CinnamonSettingsApp(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(
             application_id="org.cinnamon.SettingsGtk3Prototype",
-            flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
 
     def do_activate(self) -> None:
@@ -283,6 +362,18 @@ class CinnamonSettingsApp(Gtk.Application):
         if not win:
             win = CinnamonSettingsWindow(self)
         win.present()
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        self.activate()
+        args = command_line.get_arguments()[1:]
+        if args:
+            mod = args[0].strip().lower()
+            route = MODULE_ROUTES.get(mod)
+            if route is not None:
+                win = self.props.active_window
+                if isinstance(win, CinnamonSettingsWindow):
+                    win.open_route(route[0], route[1])
+        return 0
 
     def _load_css(self) -> None:
         css_path = Path(__file__).parent / "style.css"
