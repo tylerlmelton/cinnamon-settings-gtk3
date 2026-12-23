@@ -4531,6 +4531,148 @@ def _build_bluetooth_box() -> Gtk.Box:
         nearby_devs.sort(key=lambda d: str(d[1].get("Alias", "")).lower())
 
         # Paired devices group
+        UUID_NAMES = {
+            "00001101": "Serial Port (SPP)",
+            "00001105": "OBEX Object Push",
+            "00001106": "OBEX File Transfer",
+            "00001108": "Headset (HSP)",
+            "0000110a": "Audio Source (A2DP)",
+            "0000110b": "Audio Sink (A2DP)",
+            "0000110c": "A/V Remote Control Target",
+            "0000110e": "A/V Remote Control (AVRCP)",
+            "00001112": "Headset Audio Gateway",
+            "0000111e": "Hands-Free (HFP)",
+            "00001124": "Human Interface Device (HID)",
+            "00001200": "PnP Information",
+            "00001800": "Generic Access",
+            "00001801": "Generic Attribute",
+            "0000180a": "Device Information",
+            "0000180f": "Battery Service",
+            "00001812": "HID over GATT (BLE)",
+        }
+
+        def _set_device_prop(dpath: str, prop: str, val: GLib.Variant) -> None:
+            if bus is None:
+                return
+            bus.call(
+                "org.bluez",
+                dpath,
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                GLib.Variant("(ssv)", ("org.bluez.Device1", prop, val)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+                lambda *_a: GLib.idle_add(_refresh_bt),
+            )
+
+        def _open_device_info_dialog(dpath: str, dprops: dict, dbatt: int | None) -> None:
+            parent = bt_box.get_toplevel()
+            dname = dprops.get("Alias") or dprops.get("Name") or dprops.get("Address", "Device")
+            dlg = Gtk.Dialog(
+                title=f"Bluetooth Device — {dname}",
+                transient_for=parent if isinstance(parent, Gtk.Window) else None,
+                modal=True,
+            )
+            dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+            dlg.set_default_size(440, -1)
+            area = dlg.get_content_area()
+            area.set_spacing(12)
+            area.set_margin_top(14)
+            area.set_margin_bottom(14)
+            area.set_margin_start(16)
+            area.set_margin_end(16)
+
+            addr = str(dprops.get("Address", "Unknown"))
+            copy_btn = Gtk.Button(label="Copy Address")
+            copy_btn.get_style_context().add_class("pill-button")
+            copy_btn.connect(
+                "clicked",
+                lambda _b: (
+                    Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(addr, -1),
+                    copy_btn.set_label("Copied!"),
+                ),
+            )
+
+            info_grp = SettingsGroup("Device Information", header_suffix=copy_btn)
+            rows_data: list[tuple[str, str]] = [
+                ("Name", str(dprops.get("Name", dname))),
+                ("Alias", str(dprops.get("Alias", dname))),
+                ("MAC Address", addr),
+                ("Status", "Connected" if dprops.get("Connected") else "Disconnected"),
+                ("Paired / Trusted", f"{'Yes' if dprops.get('Paired') else 'No'}  •  {'Trusted' if dprops.get('Trusted') else 'Not trusted'}"),
+            ]
+            if dbatt is not None:
+                rows_data.append(("Battery", f"{dbatt}%"))
+            if "RSSI" in dprops:
+                rows_data.append(("Signal Strength (RSSI)", f"{dprops['RSSI']} dBm"))
+            if dprops.get("Icon"):
+                rows_data.append(("Device Type", str(dprops["Icon"])))
+            if dprops.get("Modalias"):
+                rows_data.append(("Hardware ID (Modalias)", str(dprops["Modalias"])))
+
+            uuids = dprops.get("UUIDs") or []
+            if uuids:
+                friendly: list[str] = []
+                for u in uuids:
+                    prefix = str(u).lower()[:8]
+                    label = UUID_NAMES.get(prefix)
+                    if label and label not in friendly:
+                        friendly.append(label)
+                if friendly:
+                    rows_data.append(("Supported Profiles", ", ".join(friendly)))
+
+            for k, v in rows_data:
+                r = Gtk.ListBoxRow()
+                r.set_activatable(False)
+                h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                kl = Gtk.Label(label=k)
+                kl.set_xalign(0)
+                kl.get_style_context().add_class("row-title")
+                vl = Gtk.Label(label=v)
+                vl.set_xalign(1.0)
+                vl.set_line_wrap(True)
+                vl.set_selectable(True)
+                vl.get_style_context().add_class("row-subtitle")
+                h.pack_start(kl, False, False, 0)
+                h.pack_end(vl, True, True, 0)
+                r.add(h)
+                info_grp.add_row(r)
+
+            area.pack_start(info_grp, False, False, 0)
+            dlg.show_all()
+            dlg.run()
+            dlg.destroy()
+
+        def _open_rename_bt_dialog(dpath: str, cur_alias: str) -> None:
+            parent = bt_box.get_toplevel()
+            dlg = Gtk.Dialog(
+                title="Rename Bluetooth Device",
+                transient_for=parent if isinstance(parent, Gtk.Window) else None,
+                modal=True,
+            )
+            dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Rename", Gtk.ResponseType.OK)
+            dlg.set_default_size(360, -1)
+            area = dlg.get_content_area()
+            area.set_spacing(10)
+            area.set_margin_top(12)
+            area.set_margin_bottom(12)
+            area.set_margin_start(14)
+            area.set_margin_end(14)
+            ent = Gtk.Entry()
+            ent.set_text(cur_alias)
+            ent.set_activates_default(True)
+            area.pack_start(Gtk.Label(label="Device Alias:", xalign=0), False, False, 0)
+            area.pack_start(ent, False, False, 0)
+            dlg.set_default_response(Gtk.ResponseType.OK)
+            dlg.show_all()
+            if dlg.run() == Gtk.ResponseType.OK:
+                new_alias = ent.get_text().strip()
+                if new_alias:
+                    _set_device_prop(dpath, "Alias", GLib.Variant("s", new_alias))
+            dlg.destroy()
+
         paired_grp = SettingsGroup("Paired Devices")
         if not paired_devs:
             erow = Gtk.ListBoxRow()
@@ -4544,6 +4686,7 @@ def _build_bluetooth_box() -> Gtk.Box:
             for dev_path, props, batt in paired_devs:
                 name = props.get("Alias") or props.get("Name") or props.get("Address", "Unknown")
                 connected = bool(props.get("Connected", False))
+                trusted = bool(props.get("Trusted", False))
                 icon_name = props.get("Icon", "bluetooth-symbolic")
                 status_parts = ["Connected" if connected else "Disconnected"]
                 if batt is not None:
@@ -4552,6 +4695,7 @@ def _build_bluetooth_box() -> Gtk.Box:
 
                 row = Gtk.ListBoxRow()
                 row.set_activatable(False)
+                ev_box = Gtk.EventBox()
                 hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
                 ico = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
                 ico.set_pixel_size(20)
@@ -4567,6 +4711,26 @@ def _build_bluetooth_box() -> Gtk.Box:
                 tbox.pack_start(tl, False, False, 0)
                 tbox.pack_start(sl, False, False, 0)
                 hbox.pack_start(tbox, True, True, 0)
+
+                trust_btn = Gtk.ToggleButton(label="Trusted" if trusted else "Trust")
+                trust_btn.set_valign(Gtk.Align.CENTER)
+                trust_btn.set_active(trusted)
+                trust_btn.set_tooltip_text("Mark or unmark device as trusted")
+                trust_btn.get_style_context().add_class("family-pill-btn")
+                trust_btn.connect(
+                    "toggled",
+                    lambda b, dp=dev_path: _set_device_prop(dp, "Trusted", GLib.Variant("b", b.get_active())),
+                )
+
+                info_btn = Gtk.Button()
+                info_btn.set_valign(Gtk.Align.CENTER)
+                info_btn.set_tooltip_text("Device information")
+                info_btn.get_style_context().add_class("pill-button")
+                info_btn.add(Gtk.Image.new_from_icon_name("dialog-information-symbolic", Gtk.IconSize.MENU))
+                info_btn.connect(
+                    "clicked",
+                    lambda _b, dp=dev_path, pr=props, ba=batt: _open_device_info_dialog(dp, pr, ba),
+                )
 
                 conn_btn = Gtk.Button(label="Disconnect" if connected else "Connect")
                 conn_btn.set_valign(Gtk.Align.CENTER)
@@ -4597,9 +4761,65 @@ def _build_bluetooth_box() -> Gtk.Box:
                     ),
                 )
 
+                # Right-click context menu (like Blueman)
+                def _on_row_right_click(
+                    _w,
+                    ev: Gdk.EventButton,
+                    dp: str = dev_path,
+                    pr: dict = props,
+                    ba: int | None = batt,
+                    c: bool = connected,
+                    tr: bool = trusted,
+                    nm: str = name,
+                    ap: str = adapter_path,
+                ) -> bool:
+                    if ev.button != 3:
+                        return False
+                    menu = Gtk.Menu()
+
+                    mi_info = Gtk.MenuItem(label="Device Information…")
+                    mi_info.connect("activate", lambda _m: _open_device_info_dialog(dp, pr, ba))
+                    menu.append(mi_info)
+
+                    mi_conn = Gtk.MenuItem(label="Disconnect" if c else "Connect")
+                    mi_conn.set_sensitive(powered)
+                    mi_conn.connect(
+                        "activate",
+                        lambda _m: _call_bluez(dp, "org.bluez.Device1", "Disconnect" if c else "Connect", on_done=_refresh_bt),
+                    )
+                    menu.append(mi_conn)
+
+                    mi_trust = Gtk.CheckMenuItem(label="Trusted")
+                    mi_trust.set_active(tr)
+                    mi_trust.connect(
+                        "toggled",
+                        lambda m: _set_device_prop(dp, "Trusted", GLib.Variant("b", m.get_active())),
+                    )
+                    menu.append(mi_trust)
+
+                    mi_rename = Gtk.MenuItem(label="Rename…")
+                    mi_rename.connect("activate", lambda _m: _open_rename_bt_dialog(dp, nm))
+                    menu.append(mi_rename)
+
+                    menu.append(Gtk.SeparatorMenuItem())
+                    mi_rm = Gtk.MenuItem(label="Forget Device")
+                    mi_rm.connect(
+                        "activate",
+                        lambda _m: _call_bluez(ap, "org.bluez.Adapter1", "RemoveDevice", GLib.Variant("(o)", (dp,)), on_done=_refresh_bt),
+                    )
+                    menu.append(mi_rm)
+
+                    menu.show_all()
+                    menu.popup_at_pointer(ev)
+                    return True
+
+                ev_box.connect("button-press-event", _on_row_right_click)
                 hbox.pack_end(rm_btn, False, False, 0)
+                hbox.pack_end(info_btn, False, False, 0)
+                hbox.pack_end(trust_btn, False, False, 0)
                 hbox.pack_end(conn_btn, False, False, 0)
-                row.add(hbox)
+                ev_box.add(hbox)
+                row.add(ev_box)
                 paired_grp.add_row(row)
         content_container.pack_start(paired_grp, False, False, 0)
 
