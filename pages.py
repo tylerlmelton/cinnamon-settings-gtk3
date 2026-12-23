@@ -1118,21 +1118,24 @@ def build_appearance_page() -> Gtk.Widget:
         )
         auto_accent_row.switch.set_active(bool(prefs.get("auto_accent", False)))
 
-        def _apply_auto_accent_from_bg() -> None:
+        def _apply_auto_accent_from_bg(always_apply: bool = False) -> None:
             if not auto_accent_row.switch.get_active() or not bg_settings:
+                if always_apply:
+                    apply_current_selection()
                 return
             wp_path = _uri_to_path(bg_settings.get_string("picture-uri"))
             variants = styles.get(state["family"], {}).get(state["mode"], [])
             matched = _pick_accent_from_wallpaper(wp_path, variants)
-            if not matched:
-                return
-            state["variant"] = matched
-            updating_ui["flag"] = True
-            btn = swatch_buttons.get(matched)
-            if btn is not None:
-                btn.set_active(True)
-            updating_ui["flag"] = False
-            apply_current_selection()
+            if matched:
+                state["variant"] = matched
+                updating_ui["flag"] = True
+                btn = swatch_buttons.get(matched)
+                if btn is not None:
+                    btn.set_active(True)
+                updating_ui["flag"] = False
+                apply_current_selection()
+            elif always_apply:
+                apply_current_selection()
 
         def rebuild_swatches() -> None:
             updating_ui["flag"] = True
@@ -1215,7 +1218,7 @@ def build_appearance_page() -> Gtk.Widget:
                     state["mode"] = next(iter(styles[f]))
                 rebuild_swatches()
                 if auto_accent_row.switch.get_active():
-                    _apply_auto_accent_from_bg()
+                    _apply_auto_accent_from_bg(always_apply=True)
                 else:
                     apply_current_selection()
 
@@ -1262,7 +1265,7 @@ def build_appearance_page() -> Gtk.Widget:
                 state["mode"] = k
                 rebuild_swatches()
                 if auto_accent_row.switch.get_active():
-                    _apply_auto_accent_from_bg()
+                    _apply_auto_accent_from_bg(always_apply=True)
                 else:
                     apply_current_selection()
 
