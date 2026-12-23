@@ -40,6 +40,68 @@ HOME_TILES = [
     ("system-info", "System Information", "dialog-information-symbolic", "Device name, OS, hardware, storage, reports"),
 ]
 
+# Individual settings index for live deep search on the Home page:
+# (title, breadcrumb, icon_name, page_id, sub_page_id, keywords)
+SETTINGS_SEARCH_INDEX: list[tuple[str, str, str, str, str | None, str]] = [
+    # Appearance
+    ("Light, Mixed & Dark Style", "Appearance", "applications-graphics-symbolic", "appearance", "main", "theme light dark mixed mint-y mint-l mint-x accent color"),
+    ("Auto Accent from Wallpaper", "Appearance", "applications-graphics-symbolic", "appearance", "main", "auto accent color wallpaper match"),
+    ("Background & Wallpapers", "Appearance", "preferences-desktop-wallpaper-symbolic", "appearance", "main", "wallpaper background picture image slideshow aspect zoom"),
+    ("Fonts & Text Scaling", "Appearance", "preferences-desktop-font-symbolic", "appearance", "main", "font default monospace document window title scaling hinting antialiasing rgba"),
+    ("Desktop & Window Effects", "Appearance", "applications-graphics-symbolic", "appearance", "main", "effects animation fly fade minimize close maximize tiling speed"),
+    ("Advanced Theme Settings", "Appearance › Advanced Theme Settings", "applications-graphics-symbolic", "appearance", "advanced", "gtk theme cinnamon desktop icons mouse pointer cursor scrollbar width add remove"),
+    ("Mouse Pointer / Cursor Theme", "Appearance › Advanced Theme Settings", "input-mouse-symbolic", "appearance", "advanced", "cursor pointer mouse theme"),
+    # Preferences
+    ("Desktop Icons & Monitor Layout", "Preferences › Desktop", "user-desktop-symbolic", "preferences", "desktop", "desktop icons computer home trash volumes network orphaned"),
+    ("Compositor, Logout Timer & Memory Limit", "Preferences › General", "preferences-system-symbolic", "preferences", "general", "compositor fullscreen unredirect logout shutdown timer memory limit restart cinnamon"),
+    ("Touchpad & Touchscreen Gestures", "Preferences › Gestures", "input-touchpad-symbolic", "preferences", "gestures", "gestures swipe pinch tap fingers threshold"),
+    ("Languages & Input Method", "Preferences › Language & Input", "preferences-desktop-locale-symbolic", "preferences", "language", "language locale region input method fcitx ibus unicode mintlocale"),
+    ("Notifications", "Preferences › Notifications", "preferences-system-notifications-symbolic", "preferences", "notifications", "notifications alert banner popup bottom fullscreen fade duration"),
+    ("Panel Auto-Hide, Height & Edit Mode", "Preferences › Panel", "view-continuous-symbolic", "preferences", "panel", "panel autohide height delay edit mode barriers"),
+    ("Preferred / Default Applications", "Preferences › Preferred Apps", "application-x-executable-symbolic", "preferences", "preferred", "default preferred applications browser web mail text music video photos pdf"),
+    ("Screensaver & Lock Screen", "Preferences › Screensaver", "preferences-desktop-screensaver-symbolic", "preferences", "screensaver", "screensaver lock screen idle delay clock album art away message"),
+    ("Startup Applications", "Preferences › Startup Apps", "system-run-symbolic", "preferences", "startup", "startup autostart login boot apps"),
+    # Windows & Workspaces
+    ("Window Focus, Tiling & Placement", "Windows & Workspaces", "view-grid-symbolic", "windows", None, "window focus sloppy mouse center modal edge tiling auto maximize raise click"),
+    ("Workspaces", "Windows & Workspaces", "view-grid-symbolic", "windows", None, "workspaces virtual desktops dynamic wrap cycle count"),
+    ("Hot Corners", "Windows & Workspaces", "view-grid-symbolic", "windows", None, "hot corners top left right bottom expo scale show desktop command delay"),
+    # Hardware
+    ("Display Resolution, Refresh Rate & Rotation", "Hardware › Display", "video-display-symbolic", "hardware", "display", "display monitor resolution refresh rate hz rotation primary layout"),
+    ("HiDPI & Fractional Scaling", "Hardware › Display", "video-display-symbolic", "hardware", "display", "scaling hidpi fractional 125 150 200 upscale"),
+    ("Night Light", "Hardware › Display", "weather-clear-night-symbolic", "hardware", "nightlight", "night light color temperature warm blue light schedule sunset sunrise"),
+    ("Bluetooth Devices & Pairing", "Hardware › Bluetooth", "bluetooth-active-symbolic", "hardware", "bluetooth", "bluetooth pair connect trust rename battery rssi wireless headphones blueman"),
+    ("Color Profiles & Calibration", "Hardware › Color", "preferences-color-symbolic", "hardware", "color", "color icc profile calibration colord display printer"),
+    ("Disks & Storage Partitions", "Hardware › Disks", "drive-harddisk-symbolic", "hardware", "disks", "disks drives storage ssd nvme hdd partitions free space gnome-disks"),
+    ("Graphics Tablet (Wacom)", "Hardware › Graphics Tablet", "input-tablet-symbolic", "hardware", "tablet", "graphics tablet wacom stylus pen pressure buttons"),
+    ("Key Repeat, Num Lock & Cursor Blink", "Hardware › Keyboard", "input-keyboard-symbolic", "hardware", "keyboard", "keyboard typing repeat delay interval numlock cursor blink"),
+    ("Keyboard Shortcuts & Custom Bindings", "Hardware › Keyboard › Shortcuts", "preferences-desktop-keyboard-shortcuts-symbolic", "hardware", "keyboard-shortcuts", "keyboard shortcuts hotkeys keybindings custom accelerator"),
+    ("Keyboard Layouts", "Hardware › Keyboard › Layouts", "preferences-desktop-locale-symbolic", "hardware", "keyboard-layouts", "keyboard layouts xkb language switch flags"),
+    ("XKB Options", "Hardware › Keyboard › XKB Options", "preferences-system-symbolic", "hardware", "keyboard-xkb", "xkb options caps lock compose ctrl alt backspace swap"),
+    ("Mouse Speed, Acceleration & Natural Scroll", "Hardware › Mouse & Touchpad", "input-mouse-symbolic", "hardware", "mouse", "mouse pointer speed acceleration left handed natural scroll middle click double click cursor size"),
+    ("Touchpad Tap-to-Click & Scrolling", "Hardware › Mouse & Touchpad", "input-touchpad-symbolic", "hardware", "mouse", "touchpad tap to click disable while typing two finger edge scrolling"),
+    ("Wi-Fi, Wired & Network Devices", "Hardware › Network", "network-wireless-symbolic", "hardware", "network", "network wifi wireless wired ethernet loopback p2p vpn ip connection"),
+    ("Network Proxy", "Hardware › Network", "network-wireless-symbolic", "hardware", "network", "proxy http https socks pac manual"),
+    ("Batteries, Power Mode & Sleep Timers", "Hardware › Power Management", "battery-good-symbolic", "hardware", "power", "power battery balanced performance saver sleep suspend hibernate lid brightness dimming"),
+    ("Printers & Print Queue", "Hardware › Printers", "printer-symbolic", "hardware", "printers", "printers cups print queue test page pause default"),
+    ("Sound Output, Input & Balance", "Hardware › Sound", "audio-volume-high-symbolic", "hardware", "sound", "sound audio volume speakers headphones microphone input level mute balance fade subwoofer over-amplification"),
+    ("Test Sound (Speakers)", "Hardware › Sound", "audio-speakers-symbolic", "hardware", "sound", "test sound speakers front left right surround"),
+    ("Sound Effects & App Volumes", "Hardware › Sound", "audio-volume-high-symbolic", "hardware", "sound", "sound effects login logout notification volume change applications"),
+    ("Thunderbolt Devices", "Hardware › Thunderbolt", "thunderbolt-symbolic", "hardware", "thunderbolt", "thunderbolt bolt dock authorize security"),
+    # Spices
+    ("Actions, Applets, Desklets & Extensions", "Spices", "application-x-addon-symbolic", "spices", None, "spices actions nemo context menu applets desklets extensions plugins download"),
+    # Accessibility
+    ("Desktop Zoom, Screen Reader & High Contrast", "Accessibility", "preferences-desktop-accessibility-symbolic", "accessibility", None, "accessibility zoom magnifier lens screen reader orca high contrast"),
+    ("On-Screen Keyboard, Sticky, Slow & Bounce Keys", "Accessibility", "preferences-desktop-accessibility-symbolic", "accessibility", None, "virtual keyboard on-screen sticky slow bounce keys mouse keys hover dwell click"),
+    # Privacy
+    ("Recent Files, Auto Cleanup & Connectivity Check", "Privacy", "preferences-system-privacy-symbolic", "privacy", None, "privacy recent files trash temp cleanup internet connectivity check"),
+    # Date & Time
+    ("Time Zone, Network Time & Clock Format", "Date & Time", "preferences-system-time-symbolic", "clock", None, "date time clock timezone map ntp 24h seconds first day of week"),
+    # Administration
+    ("Users, Login Window, Firewall & Driver Manager", "Administration", "security-high-symbolic", "administration", None, "administration users groups login window lightdm firewall gufw fingerprints driver manager software sources ppa synaptic grub"),
+    # System Information
+    ("Device Name, OS, Hardware & Storage Info", "System Information", "dialog-information-symbolic", "system-info", None, "system information about device name rename hostname os kernel cpu ram memory gpu storage mintreport"),
+]
+
 NAV_ITEMS = [
     ("home", "Home", "go-home-symbolic", None, "home overview start"),
     ("appearance", "Appearance", "applications-graphics-symbolic", build_appearance_page, "theme icon font cursor pointer wallpaper background slideshow scale animation effects contrast mint-y mint-l mint-x"),
@@ -244,22 +306,119 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
             if isinstance(child, Gtk.FlowBoxChild):
                 tile_entries.append((child, pid, f"{tlabel} {tdesc} {kw_by_id.get(pid, '')}".lower()))
 
+        # Dropdown popover anchored to the search box (keeps Home grid visible underneath)
+        results_popover = Gtk.Popover.new(home_search)
+        results_popover.set_position(Gtk.PositionType.BOTTOM)
+        results_popover.set_modal(False)
+
+        pop_scroll = Gtk.ScrolledWindow()
+        pop_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        pop_scroll.set_min_content_width(380)
+        pop_scroll.set_max_content_width(380)
+        pop_scroll.set_max_content_height(340)
+        pop_scroll.set_propagate_natural_height(True)
+
+        results_list = Gtk.ListBox()
+        results_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        pop_scroll.add(results_list)
+        pop_scroll.show_all()
+        results_popover.add(pop_scroll)
+
+        first_match: dict = {"route": None}
+
+        def _open_search_result(pid: str, sub: str | None) -> None:
+            results_popover.popdown()
+            home_search.set_text("")
+            self.open_route(pid, sub)
+
         def _on_home_search(entry: Gtk.SearchEntry) -> None:
             q = entry.get_text().strip().lower()
-            for child, _pid, hay in tile_entries:
-                child.set_visible(not q or q in hay)
+            for ch in results_list.get_children():
+                results_list.remove(ch)
+            first_match["route"] = None
 
-        def _on_home_activate(entry: Gtk.SearchEntry) -> None:
-            q = entry.get_text().strip().lower()
             if not q:
+                results_popover.popdown()
                 return
-            for child, pid, _hay in tile_entries:
-                if child.get_visible():
-                    self.open_route(pid, "main")
-                    break
+
+            tokens = [t for t in q.split() if t]
+            matches: list[tuple[int, str, str, str, str, str | None]] = []
+            for stitle, crumb, sicon, pid, sub, skw in SETTINGS_SEARCH_INDEX:
+                hay = f"{stitle} {crumb} {skw}".lower()
+                if all(tok in hay for tok in tokens):
+                    score = 0 if q in stitle.lower() else 1
+                    matches.append((score, stitle, crumb, sicon, pid, sub))
+            matches.sort(key=lambda m: (m[0], m[1].lower()))
+
+            if not matches:
+                erow = Gtk.ListBoxRow()
+                erow.set_activatable(False)
+                el = Gtk.Label(label=f'No settings matching "{entry.get_text().strip()}"')
+                el.set_xalign(0)
+                el.set_margin_top(10)
+                el.set_margin_bottom(10)
+                el.set_margin_start(12)
+                el.set_margin_end(12)
+                el.get_style_context().add_class("row-subtitle")
+                erow.add(el)
+                results_list.add(erow)
+            else:
+                first_match["route"] = (matches[0][4], matches[0][5])
+                for _sc, stitle, crumb, sicon, pid, sub in matches[:12]:
+                    r = Gtk.ListBoxRow()
+                    r.set_activatable(False)
+                    r.get_style_context().add_class("nav-row")
+                    b = Gtk.Button()
+                    b.get_style_context().add_class("nav-row-btn")
+                    b.connect("clicked", lambda _b, p=pid, s=sub: _open_search_result(p, s))
+
+                    hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                    ico = Gtk.Image.new_from_icon_name(sicon, Gtk.IconSize.MENU)
+                    ico.set_pixel_size(18)
+                    hb.pack_start(ico, False, False, 0)
+
+                    tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    tl = Gtk.Label(label=stitle)
+                    tl.set_xalign(0)
+                    tl.set_ellipsize(3)
+                    tl.get_style_context().add_class("row-title")
+                    cl = Gtk.Label(label=crumb)
+                    cl.set_xalign(0)
+                    cl.set_ellipsize(3)
+                    cl.get_style_context().add_class("row-subtitle")
+                    tb.pack_start(tl, False, False, 0)
+                    tb.pack_start(cl, False, False, 0)
+                    hb.pack_start(tb, True, True, 0)
+
+                    chev = Gtk.Image.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU)
+                    chev.get_style_context().add_class("nav-row-chevron")
+                    hb.pack_end(chev, False, False, 0)
+
+                    b.add(hb)
+                    r.add(b)
+                    results_list.add(r)
+
+            results_list.show_all()
+            target_w = max(380, home_search.get_allocated_width())
+            pop_scroll.set_size_request(target_w, -1)
+            results_popover.set_size_request(target_w, -1)
+            results_popover.popup()
+
+        def _on_home_activate(_entry: Gtk.SearchEntry) -> None:
+            if first_match["route"] is not None:
+                pid, sub = first_match["route"]
+                _open_search_result(pid, sub)
+
+        def _on_search_key(_w, ev: Gdk.EventKey) -> bool:
+            if ev.keyval == Gdk.KEY_Escape and (results_popover.get_visible() or home_search.get_text()):
+                results_popover.popdown()
+                home_search.set_text("")
+                return True
+            return False
 
         home_search.connect("search-changed", _on_home_search)
         home_search.connect("activate", _on_home_activate)
+        home_search.connect("key-press-event", _on_search_key)
 
         outer.pack_start(flow, True, True, 8)
         scroll.add(outer)

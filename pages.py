@@ -876,9 +876,10 @@ def _load_rounded_cover_pixbuf(
 
 
 def _launch_cinnamon_module(module: str) -> None:
+    binary = "/usr/bin/cinnamon-settings.orig" if Path("/usr/bin/cinnamon-settings.orig").is_file() else "cinnamon-settings"
     try:
         subprocess.Popen(
-            ["cinnamon-settings", module],
+            [binary, module],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -4296,14 +4297,21 @@ def _parse_xrandr_outputs() -> list[dict]:
             name = parts[0]
             primary = "primary" in parts
             rotation = "normal"
+            pos_x, pos_y, geom_w, geom_h = 0, 0, 1920, 1080
             for tok in parts:
                 if tok in ("left", "right", "inverted"):
                     rotation = tok
-                    break
+                m_geom = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", tok)
+                if m_geom:
+                    geom_w, geom_h, pos_x, pos_y = (int(m_geom.group(i)) for i in range(1, 5))
             current = {
                 "name": name,
                 "primary": primary,
                 "rotation": rotation,
+                "x": pos_x,
+                "y": pos_y,
+                "w": geom_w,
+                "h": geom_h,
                 "active_mode": "",
                 "active_rate": "",
                 "modes": [],
@@ -8289,15 +8297,211 @@ def build_hardware_page() -> Gtk.Stack:
 
                 monitors_container.pack_start(grp, False, False, 0)
 
-            layout_grp = SettingsGroup("Multi-Monitor Arrangement")
-            layout_grp.add_row(
-                ActionRow(
-                    "Arrange & Mirror Displays",
-                    "Open Layout",
-                    lambda: _launch_cinnamon_module("display"),
-                    subtitle="Drag monitors to reposition them or toggle display mirroring",
-                )
+            # Interactive Multi-Monitor Arrangement canvas
+            layout_items = [
+                {
+                    "name": m["name"],
+                    "x": m["x"],
+                    "y": m["y"],
+                    "w": m["w"],
+                    "h": m["h"],
+                    "primary": m["primary"],
+                }
+                for m in outputs
+            ]
+            drag_state: dict = {"idx": -1, "off_x": 0.0, "off_y": 0.0, "scale": 0.08, "ox": 20.0, "oy": 20.0}
+
+            canvas = Gtk.DrawingArea()
+            canvas.set_size_request(-1, 190)
+            canvas.add_events(
+                Gdk.EventMask.BUTTON_PRESS_MASK
+                | Gdk.EventMask.BUTTON_RELEASE_MASK
+                | Gdk.EventMask.POINTER_MOTION_MASK
             )
+
+            def _compute_transform(alloc_w: int, alloc_h: int) -> tuple[float, float, float]:
+                if not layout_items:
+                    return 0.08, 20.0, 20.0
+                min_x = min(it["x"] for it in layout_items)
+                min_y = min(it["y"] for it in layout_items)
+                max_x = max(it["x"] + it["w"] for it in layout_items)
+                max_y = max(it["y"] + it["h"] for it in layout_items)
+                span_w = max(1, max_x - min_x)
+                span_h = max(1, max_y - min_y)
+                pad = 24.0
+                sc = min((alloc_w - 2 * pad) / span_w, (alloc_h - 2 * pad) / span_h, 0.12)
+                ox = (alloc_w - span_w * sc) / 2.0 - min_x * sc
+                oy = (alloc_h - span_h * sc) / 2.0 - min_y * sc
+                return sc, ox, oy
+
+            def _on_draw_layout(widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
+                alloc = widget.get_allocation()
+                sc, ox, oy = _compute_transform(alloc.width, alloc.height)
+                drag_state["scale"], drag_state["ox"], drag_state["oy"] = sc, ox, oy
+
+                # Subtle canvas background
+                cr.set_source_rgba(0.5, 0.5, 0.5, 0.08)
+                cr.rectangle(0, 0, alloc.width, alloc.height)
+                cr.fill()
+
+                for i, it in enumerate(layout_items):
+                    rx = ox + it["x"] * sc
+                    ry = oy + it["y"] * sc
+                    rw = max(48.0, it["w"] * sc)
+                    rh = max(32.0, it["h"] * sc)
+
+                    # Monitor fill
+                    if it["primary"]:
+                        cr.set_source_rgba(0.10, 0.61, 0.66, 0.28)
+                    else:
+                        cr.set_source_rgba(0.5, 0.5, 0.5, 0.22)
+                    cr.rectangle(rx, ry, rw, rh)
+                    cr.fill_preserve()
+
+                    # Monitor border
+                    if i == drag_state["idx"]:
+                        cr.set_source_rgba(0.10, 0.61, 0.66, 1.0)
+                        cr.set_line_width(2.5)
+                    elif it["primary"]:
+                        cr.set_source_rgba(0.10, 0.61, 0.66, 0.85)
+                        cr.set_line_width(2.0)
+                    else:
+                        cr.set_source_rgba(0.7, 0.7, 0.7, 0.65)
+                        cr.set_line_width(1.5)
+                    cr.stroke()
+
+                    # Label
+                    cr.set_source_rgba(0.95, 0.95, 0.95, 0.95)
+                    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                    cr.set_font_size(12)
+                    label_txt = f"{it['name']} ★" if it["primary"] else it["name"]
+                    ext = cr.text_extents(label_txt)
+                    cr.move_to(rx + (rw - ext.width) / 2.0, ry + rh / 2.0)
+                    cr.show_text(label_txt)
+
+                    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+                    cr.set_font_size(10)
+                    res_txt = f"{it['w']}×{it['h']}"
+                    rext = cr.text_extents(res_txt)
+                    cr.move_to(rx + (rw - rext.width) / 2.0, ry + rh / 2.0 + 14)
+                    cr.show_text(res_txt)
+                return False
+
+            def _on_press_layout(_w, ev: Gdk.EventButton) -> bool:
+                if ev.button != 1:
+                    return False
+                sc, ox, oy = drag_state["scale"], drag_state["ox"], drag_state["oy"]
+                for i in range(len(layout_items) - 1, -1, -1):
+                    it = layout_items[i]
+                    rx = ox + it["x"] * sc
+                    ry = oy + it["y"] * sc
+                    rw = max(48.0, it["w"] * sc)
+                    rh = max(32.0, it["h"] * sc)
+                    if rx <= ev.x <= rx + rw and ry <= ev.y <= ry + rh:
+                        drag_state["idx"] = i
+                        drag_state["off_x"] = (ev.x - rx) / sc
+                        drag_state["off_y"] = (ev.y - ry) / sc
+                        canvas.queue_draw()
+                        return True
+                return False
+
+            def _on_motion_layout(_w, ev: Gdk.EventMotion) -> bool:
+                idx = drag_state["idx"]
+                if idx < 0:
+                    return False
+                sc, ox, oy = drag_state["scale"], drag_state["ox"], drag_state["oy"]
+                nx = int(round((ev.x - ox) / sc - drag_state["off_x"]))
+                ny = int(round((ev.y - oy) / sc - drag_state["off_y"]))
+                # Snap to nearby monitor edges within 120px
+                cur = layout_items[idx]
+                for j, other in enumerate(layout_items):
+                    if j == idx:
+                        continue
+                    for sx in (other["x"] + other["w"], other["x"] - cur["w"], other["x"]):
+                        if abs(nx - sx) < 120:
+                            nx = sx
+                    for sy in (other["y"], other["y"] + other["h"], other["y"] - cur["h"]):
+                        if abs(ny - sy) < 120:
+                            ny = sy
+                cur["x"], cur["y"] = nx, ny
+                canvas.queue_draw()
+                return True
+
+            def _on_release_layout(_w, _ev: Gdk.EventButton) -> bool:
+                if drag_state["idx"] >= 0:
+                    drag_state["idx"] = -1
+                    canvas.queue_draw()
+                return False
+
+            canvas.connect("draw", _on_draw_layout)
+            canvas.connect("button-press-event", _on_press_layout)
+            canvas.connect("motion-notify-event", _on_motion_layout)
+            canvas.connect("button-release-event", _on_release_layout)
+
+            def _apply_arranged_layout() -> None:
+                if not layout_items:
+                    return
+                min_x = min(it["x"] for it in layout_items)
+                min_y = min(it["y"] for it in layout_items)
+                args: list[str] = []
+                for it in layout_items:
+                    px = it["x"] - min_x
+                    py = it["y"] - min_y
+                    args.extend(["--output", it["name"], "--pos", f"{px}x{py}"])
+                _run_xrandr(args)
+                GLib.timeout_add(350, lambda: (_rebuild_monitors(), False)[1])
+
+            def _mirror_displays() -> None:
+                if len(layout_items) < 2:
+                    return
+                primary_item = next((it for it in layout_items if it["primary"]), layout_items[0])
+                base = primary_item["name"]
+                args: list[str] = ["--output", base, "--pos", "0x0"]
+                for it in layout_items:
+                    if it["name"] != base:
+                        args.extend(["--output", it["name"], "--same-as", base])
+                _run_xrandr(args)
+                GLib.timeout_add(350, lambda: (_rebuild_monitors(), False)[1])
+
+            def _extend_displays() -> None:
+                if len(layout_items) < 2:
+                    return
+                # Place primary monitor at 0x0 and extend remaining monitors to its right
+                ordered = sorted(layout_items, key=lambda it: (not it["primary"], it["x"]))
+                x_cursor = 0
+                args: list[str] = []
+                for it in ordered:
+                    args.extend(["--output", it["name"], "--pos", f"{x_cursor}x0"])
+                    x_cursor += it["w"]
+                _run_xrandr(args)
+                GLib.timeout_add(350, lambda: (_rebuild_monitors(), False)[1])
+
+            layout_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            if len(layout_items) > 1:
+                ext_btn = Gtk.Button(label="Extend")
+                ext_btn.get_style_context().add_class("pill-button")
+                ext_btn.connect("clicked", lambda _b: _extend_displays())
+                layout_btns.pack_start(ext_btn, False, False, 0)
+
+                mir_btn = Gtk.Button(label="Mirror")
+                mir_btn.get_style_context().add_class("pill-button")
+                mir_btn.connect("clicked", lambda _b: _mirror_displays())
+                layout_btns.pack_start(mir_btn, False, False, 0)
+            apply_lay_btn = Gtk.Button(label="Apply Layout")
+            apply_lay_btn.get_style_context().add_class("pill-button")
+            apply_lay_btn.set_sensitive(len(layout_items) > 1)
+            apply_lay_btn.connect("clicked", lambda _b: _apply_arranged_layout())
+            layout_btns.pack_start(apply_lay_btn, False, False, 0)
+
+            layout_grp = SettingsGroup(
+                "Multi-Monitor Arrangement",
+                description="Drag displays to reposition them (edges snap automatically), then click Apply Layout.",
+                header_suffix=layout_btns,
+            )
+            c_row = Gtk.ListBoxRow()
+            c_row.set_activatable(False)
+            c_row.add(canvas)
+            layout_grp.add_row(c_row)
             monitors_container.pack_start(layout_grp, False, False, 0)
 
         monitors_container.show_all()
@@ -8518,6 +8722,11 @@ def build_hardware_page() -> Gtk.Stack:
                     return False
 
                 GLib.idle_add(_scroll_to_nl)
+            return
+        if sub_id in ("keyboard-shortcuts", "keyboard-layouts", "keyboard-xkb"):
+            lbl, sub, fn = hw_by_id["keyboard"]
+            _open_hw_subpage("keyboard", lbl, sub, fn)
+            hw_stack.set_visible_child_name(sub_id)
             return
         if sub_id in hw_by_id:
             lbl, sub, fn = hw_by_id[sub_id]

@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG_NAME="cinnamon-settings-modern"
-VERSION="1.0.2"
+VERSION="1.0.3"
 BUILD_ROOT="$PROJECT_DIR/build/deb/${PKG_NAME}_${VERSION}_all"
 DIST_DIR="$PROJECT_DIR/dist"
 OUT_DEB="$DIST_DIR/${PKG_NAME}_${VERSION}_all.deb"
