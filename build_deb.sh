@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG_NAME="cinnamon-settings-modern"
-VERSION="1.0.4"
+VERSION="1.1.0"
 BUILD_ROOT="$PROJECT_DIR/build/deb/${PKG_NAME}_${VERSION}_all"
 DIST_DIR="$PROJECT_DIR/dist"
 OUT_DEB="$DIST_DIR/${PKG_NAME}_${VERSION}_all.deb"
@@ -20,6 +20,7 @@ cp "$PROJECT_DIR/main.py" \
    "$PROJECT_DIR/pages.py" \
    "$PROJECT_DIR/widgets.py" \
    "$PROJECT_DIR/spices.py" \
+   "$PROJECT_DIR/flatpak_permissions.py" \
    "$PROJECT_DIR/style.css" \
    "$BUILD_ROOT/usr/share/$PKG_NAME/"
 python3 -m compileall -q "$BUILD_ROOT/usr/share/$PKG_NAME"
@@ -47,7 +48,8 @@ Maintainer: Tyler Melton <tyler@localhost>
 Description: Modern GTK3 System Settings for Cinnamon
  A modern, card-based GTK3 System Settings replacement for Cinnamon with
  native Appearance, Preferences, Windows & Workspaces, Hardware, Spices,
- Accessibility, Privacy, Date & Time, Administration, and System Information.
+ Flatpak Permissions, Accessibility, Privacy, Date & Time, Administration,
+ and System Information.
  .
  Uses dpkg-divert to safely replace /usr/bin/cinnamon-settings while preserving
  the original at /usr/bin/cinnamon-settings.orig (run with --classic to open).

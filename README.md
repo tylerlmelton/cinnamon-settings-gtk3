@@ -21,6 +21,8 @@ A modern, card-based **System Settings** replacement for **Linux Mint / Cinnamon
   - **Color** (`colormgr` devices/profiles + recalibration reminders), **Disks** (`lsblk` drives/partitions/free space + GNOME Disks), **Graphics Tablet** (`xsetwacom`), **Keyboard** (sliders for repeat/blink + dedicated **Shortcuts**, **Layouts**, and **XKB Options** sub-pages), **Mouse & Touchpad**, **Network** (NetworkManager devices with toggles & settings buttons, Wi-Fi connect, proxy), **Power Management** (UPower **Batteries** & **Devices** discrete level bars, Power Mode, timers, lid/button actions, dimming), **Printers** (CUPS printers, default, pause/resume, test page, print queue), **Sound** (PipeWire/PulseAudio output/input, live **Input Level** meter, Balance/Fade/Subwoofer, **Test Sound** speaker dialog, per-app volumes, Sound Effects with file pickers & preview), and **Thunderbolt** (`boltctl`).
 - **Spices**
   - Full Installed + Download manager for **Actions** (with embedded `NemoActionsOrganizer`), **Applets**, **Desklets**, and **Extensions**.
+- **Flatpak Permissions**
+  - Full Flatseal-compatible permission manager with **All Applications** global overrides, per-app sandbox toggles (**Share**, **Socket**, **Device**, **Allow**, **Filesystem**), **Other files** (with folder picker & syntax validation), **Persistent** paths, **Environment** variables, **Session / System Bus** talks & owns, **Portals** (`Background`, `Notifications`, `Microphone`, `Speakers`, `Camera`, `Location`), modified indicators, and one-click **Reset**.
 - **Accessibility**, **Privacy** (history, cleanup, NetworkManager connectivity check), **Date & Time** (interactive `TimezoneMap` + `timedated` D-Bus), **Administration** (dynamically detects installed Mint/system admin tools), and **System Information** (OS/Hardware/Storage overview, **Rename Device** via `hostnamed`, **Copy Info**, and `mintreport` launcher).
 - **Navigation & Performance**
   - Browser-style **Mouse Back / Forward** (buttons 8 & 9) and `Alt+Left` / `Alt+Right` history across pages and sub-pages.
@@ -31,10 +33,10 @@ A modern, card-based **System Settings** replacement for **Linux Mint / Cinnamon
 ## Installation
 
 ### Option 1: Debian Package (`.deb`) — Drop-in Replacement
-Download `cinnamon-settings-modern_1.0.4_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
+Download `cinnamon-settings-modern_1.1.0_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
 
 ```bash
-sudo apt install ./cinnamon-settings-modern_1.0.4_all.deb
+sudo apt install ./cinnamon-settings-modern_1.1.0_all.deb
 ```
 
 - Uses `dpkg-divert` to safely divert `/usr/bin/cinnamon-settings` → `/usr/bin/cinnamon-settings.orig` without breaking Cinnamon upgrades.
@@ -45,11 +47,11 @@ sudo apt install ./cinnamon-settings-modern_1.0.4_all.deb
   ```
 
 ### Option 2: AppImage (Portable)
-Download `CinnamonSettings-GTK3-1.0.4-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
+Download `CinnamonSettings-GTK3-1.1.0-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
 
 ```bash
-chmod +x CinnamonSettings-GTK3-1.0.4-x86_64.AppImage
-./CinnamonSettings-GTK3-1.0.4-x86_64.AppImage
+chmod +x CinnamonSettings-GTK3-1.1.0-x86_64.AppImage
+./CinnamonSettings-GTK3-1.1.0-x86_64.AppImage
 ```
 
 ### Option 3: Run from Source
@@ -76,6 +78,7 @@ cinnamon-settings printers
 cinnamon-settings themes
 cinnamon-settings panel
 cinnamon-settings applets
+cinnamon-settings flatpak
 ```
 
 ---
@@ -83,6 +86,6 @@ cinnamon-settings applets
 ## Building Packages
 
 ```bash
-./build_deb.sh       # Outputs dist/cinnamon-settings-modern_1.0.4_all.deb
-./build_appimage.sh  # Outputs dist/CinnamonSettings-GTK3-1.0.4-x86_64.AppImage
+./build_deb.sh       # Outputs dist/cinnamon-settings-modern_1.1.0_all.deb
+./build_appimage.sh  # Outputs dist/CinnamonSettings-GTK3-1.1.0-x86_64.AppImage
 ```

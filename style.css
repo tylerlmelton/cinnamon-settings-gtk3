@@ -471,3 +471,61 @@ button.nav-row-btn:active {
     padding: 2px;
 }
 
+/* Flatpak Permissions (Flatseal-style master-detail page) */
+.flatpak-sidebar {
+    background-color: @theme_base_color;
+    border-right: 1px solid @borders;
+}
+
+list.flatpak-app-list {
+    background-color: transparent;
+}
+
+list.flatpak-app-list row.flatpak-app-row {
+    padding: 9px 12px;
+    border-bottom: 1px solid alpha(@borders, 0.35);
+    transition: background-color 100ms ease;
+}
+
+list.flatpak-app-list row.flatpak-app-row:hover {
+    background-color: alpha(@theme_fg_color, 0.05);
+}
+
+list.flatpak-app-list row.flatpak-app-row:selected {
+    background-color: alpha(@theme_selected_bg_color, 0.18);
+    color: @theme_fg_color;
+}
+
+.flatpak-header-card {
+    background-color: @theme_base_color;
+    border: 1px solid @borders;
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 1px 2px alpha(black, 0.06);
+}
+
+.flatpak-modified-dot {
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: @theme_selected_bg_color;
+}
+
+.flatpak-reset-btn:not(:disabled) {
+    color: #e03131;
+    border-color: alpha(#e03131, 0.45);
+}
+
+.flatpak-reset-btn:not(:disabled):hover {
+    background-color: alpha(#e03131, 0.12);
+}
+
+entry.flatpak-entry-error {
+    border-color: #e03131;
+    box-shadow: inset 0 0 0 1px alpha(#e03131, 0.35);
+}
+
+.flatpak-warn-icon {
+    color: #e03131;
+}
+

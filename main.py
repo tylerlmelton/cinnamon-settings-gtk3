@@ -27,12 +27,19 @@ from pages import (
 )
 from spices import build_spices_page
 
+
+def _build_flatpak_permissions_page() -> Gtk.Widget:
+    from flatpak_permissions import build_flatpak_permissions_page
+
+    return build_flatpak_permissions_page()
+
 HOME_TILES = [
     ("appearance", "Appearance", "applications-graphics-symbolic", "Themes, backgrounds, fonts, effects"),
     ("preferences", "Preferences", "preferences-system-symbolic", "Desktop, panel, notifications, gestures, startup"),
     ("windows", "Windows & Workspaces", "view-grid-symbolic", "Window behavior, tiling, workspaces, hot corners"),
     ("hardware", "Hardware", "video-display-symbolic", "Display, Bluetooth, network, sound, power, printers"),
     ("spices", "Spices", "application-x-addon-symbolic", "Actions, applets, desklets, extensions"),
+    ("flatpak", "Flatpak Permissions", "security-medium-symbolic", "Sandbox access, filesystems, devices, portals"),
     ("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", "Zoom, screen reader, typing & mouse aids"),
     ("privacy", "Privacy", "preferences-system-privacy-symbolic", "Recent files, cleanup, connectivity"),
     ("clock", "Date & Time", "preferences-system-time-symbolic", "Time zone, network time, clock format"),
@@ -89,6 +96,9 @@ SETTINGS_SEARCH_INDEX: list[tuple[str, str, str, str, str | None, str]] = [
     ("Thunderbolt Devices", "Hardware › Thunderbolt", "thunderbolt-symbolic", "hardware", "thunderbolt", "thunderbolt bolt dock authorize security"),
     # Spices
     ("Actions, Applets, Desklets & Extensions", "Spices", "application-x-addon-symbolic", "spices", None, "spices actions nemo context menu applets desklets extensions plugins download"),
+    # Flatpak Permissions
+    ("Flatpak Permissions & Sandbox Overrides", "Flatpak Permissions", "security-medium-symbolic", "flatpak", None, "flatpak flatseal permissions sandbox overrides filesystem network gpu devices sockets dbus environment portals"),
+    ("Flatpak Filesystem, Devices & Portals", "Flatpak Permissions", "security-medium-symbolic", "flatpak", None, "flatpak host home filesystems persistent camera microphone location notifications background wayland x11 pulseaudio"),
     # Accessibility
     ("Desktop Zoom, Screen Reader & High Contrast", "Accessibility", "preferences-desktop-accessibility-symbolic", "accessibility", None, "accessibility zoom magnifier lens screen reader orca high contrast"),
     ("On-Screen Keyboard, Sticky, Slow & Bounce Keys", "Accessibility", "preferences-desktop-accessibility-symbolic", "accessibility", None, "virtual keyboard on-screen sticky slow bounce keys mouse keys hover dwell click"),
@@ -109,6 +119,7 @@ NAV_ITEMS = [
     ("windows", "Windows & Workspaces", "view-grid-symbolic", build_windows_page, "focus tile maximize workspace virtual desktop hotcorner corner expo scale overview"),
     ("hardware", "Hardware", "video-display-symbolic", build_hardware_page, "hardware display monitor resolution refresh rotation scaling hidpi fractional night light bluetooth pair wireless headphones color icc profile calibration disks storage drive ssd nvme partition wacom tablet stylus keyboard typing repeat shortcuts layouts numlock mouse touchpad pointer speed scroll tap click network wifi ethernet vpn proxy power battery sleep suspend hibernate lid brightness dimming printer cups queue print sound audio volume microphone speakers mute thunderbolt bolt dock"),
     ("spices", "Spices", "application-x-addon-symbolic", build_spices_page, "spices actions applets desklets extensions nemo context menu plugins download install"),
+    ("flatpak", "Flatpak Permissions", "security-medium-symbolic", _build_flatpak_permissions_page, "flatpak flatseal permissions sandbox overrides filesystem network gpu devices sockets dbus environment portals"),
     ("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", build_accessibility_page, "accessibility universal access zoom magnifier screen reader orca keyboard sticky slow bounce keys mouse hover dwell click"),
     ("privacy", "Privacy", "preferences-system-privacy-symbolic", build_privacy_page, "recent files trash temp cleanup history internet connectivity check portal"),
     ("clock", "Date & Time", "preferences-system-time-symbolic", build_clock_page, "date time clock timezone ntp 24h seconds calendar week"),
@@ -162,6 +173,10 @@ MODULE_ROUTES: dict[str, tuple[str, str | None]] = {
     "applets": ("spices", None),
     "desklets": ("spices", None),
     "extensions": ("spices", None),
+    # Flatpak Permissions
+    "flatpak": ("flatpak", None),
+    "flatpak-permissions": ("flatpak", None),
+    "flatseal": ("flatpak", None),
     # Other top-level pages
     "accessibility": ("accessibility", None),
     "universal-access": ("accessibility", None),

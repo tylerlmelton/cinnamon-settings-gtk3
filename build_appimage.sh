@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APPDIR="$PROJECT_DIR/build/AppDir"
 DIST_DIR="$PROJECT_DIR/dist"
-VERSION="1.0.4"
+VERSION="1.1.0"
 OUT_APPIMAGE="$DIST_DIR/CinnamonSettings-GTK3-${VERSION}-x86_64.AppImage"
 TOOL="/tmp/appimagetool-x86_64.AppImage"
 
@@ -16,6 +16,7 @@ cp "$PROJECT_DIR/main.py" \
    "$PROJECT_DIR/pages.py" \
    "$PROJECT_DIR/widgets.py" \
    "$PROJECT_DIR/spices.py" \
+   "$PROJECT_DIR/flatpak_permissions.py" \
    "$PROJECT_DIR/style.css" \
    "$APPDIR/usr/share/cinnamon-settings-gtk3/"
 python3 -m compileall -q "$APPDIR/usr/share/cinnamon-settings-gtk3"
