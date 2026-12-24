@@ -39,9 +39,9 @@ Download `cinnamon-settings-modern_1.1.0_all.deb` from [Releases](https://github
 sudo apt install ./cinnamon-settings-modern_1.1.0_all.deb
 ```
 
-- Uses `dpkg-divert` to safely divert `/usr/bin/cinnamon-settings` → `/usr/bin/cinnamon-settings.orig` without breaking Cinnamon upgrades.
-- Open the original settings app anytime with `cinnamon-settings --classic`.
-- Uninstall cleanly to restore the original:
+- Uses `dpkg-divert` to cleanly replace `/usr/bin/cinnamon-settings` without breaking Cinnamon upgrades (no `--classic` fallback).
+- Hides redundant legacy `cinnamon-settings-*.desktop` sub-module menu entries (keeping **System Settings**, **Users and Groups**, and adding a dedicated **Flatpak Permissions** menu shortcut).
+- Uninstall cleanly to restore the original settings app and menu entries:
   ```bash
   sudo apt remove cinnamon-settings-modern
   ```
