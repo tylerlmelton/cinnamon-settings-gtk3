@@ -2133,11 +2133,17 @@ def build_windows_page() -> SettingsPage:
         )
     )
     behavior.add_row(
-        SwitchRow(
-            "Center New Windows",
-            subtitle="Open newly launched windows in the center of the screen",
+        ComboRow(
+            "New Window Placement",
+            [
+                ("automatic", "Automatic"),
+                ("center", "Center"),
+                ("pointer", "Cursor"),
+                ("manual", "Manual"),
+            ],
+            subtitle="Choose where newly launched windows appear on screen",
             settings=muffin,
-            key="center-new-windows",
+            key="placement-mode",
         )
     )
     behavior.add_row(
