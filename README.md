@@ -31,10 +31,10 @@ A modern, card-based **System Settings** replacement for **Linux Mint / Cinnamon
 ## Installation
 
 ### Option 1: Debian Package (`.deb`) — Drop-in Replacement
-Download `cinnamon-settings-modern_1.0.3_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
+Download `cinnamon-settings-modern_1.0.4_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
 
 ```bash
-sudo apt install ./cinnamon-settings-modern_1.0.3_all.deb
+sudo apt install ./cinnamon-settings-modern_1.0.4_all.deb
 ```
 
 - Uses `dpkg-divert` to safely divert `/usr/bin/cinnamon-settings` → `/usr/bin/cinnamon-settings.orig` without breaking Cinnamon upgrades.
@@ -45,11 +45,11 @@ sudo apt install ./cinnamon-settings-modern_1.0.3_all.deb
   ```
 
 ### Option 2: AppImage (Portable)
-Download `CinnamonSettings-GTK3-1.0.3-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
+Download `CinnamonSettings-GTK3-1.0.4-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
 
 ```bash
-chmod +x CinnamonSettings-GTK3-1.0.3-x86_64.AppImage
-./CinnamonSettings-GTK3-1.0.3-x86_64.AppImage
+chmod +x CinnamonSettings-GTK3-1.0.4-x86_64.AppImage
+./CinnamonSettings-GTK3-1.0.4-x86_64.AppImage
 ```
 
 ### Option 3: Run from Source
@@ -83,6 +83,6 @@ cinnamon-settings applets
 ## Building Packages
 
 ```bash
-./build_deb.sh       # Outputs dist/cinnamon-settings-modern_1.0.3_all.deb
-./build_appimage.sh  # Outputs dist/CinnamonSettings-GTK3-1.0.3-x86_64.AppImage
+./build_deb.sh       # Outputs dist/cinnamon-settings-modern_1.0.4_all.deb
+./build_appimage.sh  # Outputs dist/CinnamonSettings-GTK3-1.0.4-x86_64.AppImage
 ```

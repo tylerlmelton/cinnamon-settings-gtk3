@@ -231,6 +231,15 @@ class CinnamonSettingsWindow(Gtk.ApplicationWindow):
         self.show_all()
         self.open_route("home", None)
 
+        # Silently pre-warm Appearance (and its background wallpaper thumbnails)
+        # right after Home paints so clicking Appearance opens with zero lag.
+        def _prewarm_appearance() -> bool:
+            if "appearance" not in self._page_widgets:
+                self._ensure_page("appearance")
+            return False
+
+        GLib.timeout_add(150, _prewarm_appearance)
+
     def _sync_header_nav(self) -> None:
         on_home = self._stack.get_visible_child_name() == "home"
         self._home_btn.set_sensitive(not on_home)
