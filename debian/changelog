@@ -1,3 +1,12 @@
+cinnamon-settings-modern (1.2.0-1) noble; urgency=medium
+
+  * Release v1.2.0: Global Themes (save, edit, and apply full desktop look).
+  * Add Cinnamon 6.6 picture-uri-list background schema support with safe
+    has_key() guards for LMDE 7 / older Cinnamon compatibility.
+  * Add CHANGELOG.md and index Global Themes in Home search.
+
+ -- Tyler Melton <tylerlmelton@gmail.com>  Fri, 25 Dec 2026 17:12:00 -0600
+
 cinnamon-settings-modern (1.1.0-1) noble; urgency=medium
 
   * Release v1.1.0: Top-level Flatpak Permissions page with full Flatseal parity.

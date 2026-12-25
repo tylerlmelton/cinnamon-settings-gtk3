@@ -4,7 +4,7 @@
 - **Global Themes** (*Appearance → Advanced Theme Settings → Themes*):
   - Save your complete desktop look (wallpaper, picture aspect, theme family, Light/Mixed/Dark mode, accent color, GTK theme, Cinnamon desktop theme, Icon theme, Mouse Pointer, and portal color-scheme) as a one-click **Global Theme** card.
   - Visual preview cards with rounded wallpaper thumbnails, accent color dots, **Edit (`✎`)** dialog (rename, change mode, pick wallpaper, or update snapshot to current desktop), and **Delete (`×`)** button.
-  - Full **Cinnamon 6.6** background schema support: reads and writes both `picture-uri` and `picture-uri-list` (`aa{sv}`).
+  - Full **Cinnamon 6.6** background schema support: reads and writes both `picture-uri` and `picture-uri-list` (`aa{sv}`), guarded with `has_key()` for **LMDE 7** / older Cinnamon compatibility.
   - Indexed in Home search (*"Global Themes"*).
 
 ## v1.0.4 (2026-12-23)

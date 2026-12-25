@@ -36,6 +36,7 @@ from widgets import (
     SettingsPage,
     SpinRow,
     SwitchRow,
+    has_key,
     safe_settings,
 )
 
@@ -825,17 +826,18 @@ def _get_active_wallpaper_uri(bg_settings) -> str:
     """Read active wallpaper URI from picture-uri or Cinnamon 6.6's picture-uri-list (aa{sv})."""
     if bg_settings is None:
         return ""
-    uri = bg_settings.get_string("picture-uri")
+    uri = bg_settings.get_string("picture-uri") if has_key(bg_settings, "picture-uri") else ""
     if uri:
         return uri
-    try:
-        entries = bg_settings.get_value("picture-uri-list").unpack()
-        if isinstance(entries, list) and entries:
-            first = entries[0]
-            if isinstance(first, dict) and first.get("picture-uri"):
-                return str(first["picture-uri"])
-    except Exception:
-        pass
+    if has_key(bg_settings, "picture-uri-list"):
+        try:
+            entries = bg_settings.get_value("picture-uri-list").unpack()
+            if isinstance(entries, list) and entries:
+                first = entries[0]
+                if isinstance(first, dict) and first.get("picture-uri"):
+                    return str(first["picture-uri"])
+        except Exception:
+            pass
     return ""
 
 
@@ -845,37 +847,39 @@ def _set_active_wallpaper_uri(bg_settings, wp_uri: str, picture_options: str | N
         return
     if not wp_uri.startswith("file://"):
         wp_uri = Path(wp_uri).as_uri()
-    bg_settings.set_string("picture-uri", wp_uri)
-    if picture_options:
+    if has_key(bg_settings, "picture-uri"):
+        bg_settings.set_string("picture-uri", wp_uri)
+    if picture_options and has_key(bg_settings, "picture-options"):
         bg_settings.set_string("picture-options", picture_options)
-    try:
-        raw_val = bg_settings.get_value("picture-uri-list")
-        if raw_val.get_type_string() == "aa{sv}":
-            entries = raw_val.unpack()
-            if not entries:
-                entries = [
-                    {
-                        "picture-uri": wp_uri,
-                        "picture-options": picture_options or bg_settings.get_string("picture-options") or "zoom",
-                        "color-shading-type": "solid",
-                        "primary-color": "#000000",
-                        "secondary-color": "#000000",
-                    }
+    if has_key(bg_settings, "picture-uri-list"):
+        try:
+            raw_val = bg_settings.get_value("picture-uri-list")
+            if raw_val.get_type_string() == "aa{sv}":
+                entries = raw_val.unpack()
+                if not entries:
+                    entries = [
+                        {
+                            "picture-uri": wp_uri,
+                            "picture-options": picture_options or bg_settings.get_string("picture-options") or "zoom",
+                            "color-shading-type": "solid",
+                            "primary-color": "#000000",
+                            "secondary-color": "#000000",
+                        }
+                    ]
+                else:
+                    for entry in entries:
+                        if isinstance(entry, dict):
+                            entry["picture-uri"] = wp_uri
+                            if picture_options:
+                                entry["picture-options"] = picture_options
+                packed = [
+                    {k: GLib.Variant("s", str(v)) for k, v in entry.items()}
+                    for entry in entries
+                    if isinstance(entry, dict)
                 ]
-            else:
-                for entry in entries:
-                    if isinstance(entry, dict):
-                        entry["picture-uri"] = wp_uri
-                        if picture_options:
-                            entry["picture-options"] = picture_options
-            packed = [
-                {k: GLib.Variant("s", str(v)) for k, v in entry.items()}
-                for entry in entries
-                if isinstance(entry, dict)
-            ]
-            bg_settings.set_value("picture-uri-list", GLib.Variant("aa{sv}", packed))
-    except Exception:
-        pass
+                bg_settings.set_value("picture-uri-list", GLib.Variant("aa{sv}", packed))
+        except Exception:
+            pass
 
 
 def _uri_to_path(uri: str) -> Path | None:
