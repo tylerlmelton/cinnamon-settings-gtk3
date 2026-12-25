@@ -56,7 +56,7 @@ SETTINGS_SEARCH_INDEX: list[tuple[str, str, str, str, str | None, str]] = [
     ("Background & Wallpapers", "Appearance", "preferences-desktop-wallpaper-symbolic", "appearance", "main", "wallpaper background picture image slideshow aspect zoom"),
     ("Fonts & Text Scaling", "Appearance", "preferences-desktop-font-symbolic", "appearance", "main", "font default monospace document window title scaling hinting antialiasing rgba"),
     ("Desktop & Window Effects", "Appearance", "applications-graphics-symbolic", "appearance", "main", "effects animation fly fade minimize close maximize tiling speed"),
-    ("Advanced Theme Settings", "Appearance › Advanced Theme Settings", "applications-graphics-symbolic", "appearance", "advanced", "gtk theme cinnamon desktop icons mouse pointer cursor scrollbar width add remove"),
+    ("Advanced Theme Settings & Global Themes", "Appearance › Advanced Theme Settings", "applications-graphics-symbolic", "appearance", "advanced", "gtk theme cinnamon desktop icons mouse pointer cursor scrollbar width add remove global themes presets saved styles"),
     ("Mouse Pointer / Cursor Theme", "Appearance › Advanced Theme Settings", "input-mouse-symbolic", "appearance", "advanced", "cursor pointer mouse theme"),
     # Preferences
     ("Desktop Icons & Monitor Layout", "Preferences › Desktop", "user-desktop-symbolic", "preferences", "desktop", "desktop icons computer home trash volumes network orphaned"),

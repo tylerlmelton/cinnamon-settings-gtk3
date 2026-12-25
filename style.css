@@ -285,6 +285,28 @@ scrolledwindow.wallpaper-scroll scrollbar.vertical slider:hover {
     opacity: 0.68;
 }
 
+/* Saved Custom Styles cards */
+.saved-style-card {
+    padding: 8px;
+    border-radius: 12px;
+    border: 1px solid @borders;
+    background-image: none;
+    background-color: @theme_bg_color;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.saved-style-card:hover {
+    border-color: @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.08);
+}
+
+.saved-style-dot {
+    min-width: 12px;
+    min-height: 12px;
+    border-radius: 999px;
+    border: 1px solid alpha(@theme_fg_color, 0.25);
+}
+
 /* Background picker (GNOME Settings style) */
 .group-header-btn {
     border: none;

@@ -519,6 +519,7 @@ def _discover_cursor_themes() -> list[tuple[str, str]]:
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 CUSTOM_BG_DIR = Path.home() / ".local/share/backgrounds"
 PREFS_FILE = Path.home() / ".config/cinnamon-settings-gtk3/prefs.json"
+CUSTOM_STYLES_FILE = Path.home() / ".config/cinnamon-settings-gtk3/custom-styles.json"
 PREFERRED_ACCENT_NAMES = {
     "blue", "navy", "aqua", "teal", "green", "sand",
     "brown", "grey", "orange", "red", "pink", "purple",
@@ -818,6 +819,63 @@ def _copy_custom_wallpaper(src: Path) -> Path:
 
     shutil.copy2(src, dest)
     return dest
+
+
+def _get_active_wallpaper_uri(bg_settings) -> str:
+    """Read active wallpaper URI from picture-uri or Cinnamon 6.6's picture-uri-list (aa{sv})."""
+    if bg_settings is None:
+        return ""
+    uri = bg_settings.get_string("picture-uri")
+    if uri:
+        return uri
+    try:
+        entries = bg_settings.get_value("picture-uri-list").unpack()
+        if isinstance(entries, list) and entries:
+            first = entries[0]
+            if isinstance(first, dict) and first.get("picture-uri"):
+                return str(first["picture-uri"])
+    except Exception:
+        pass
+    return ""
+
+
+def _set_active_wallpaper_uri(bg_settings, wp_uri: str, picture_options: str | None = None) -> None:
+    """Write active wallpaper URI to both picture-uri and Cinnamon 6.6's picture-uri-list (aa{sv})."""
+    if bg_settings is None or not wp_uri:
+        return
+    if not wp_uri.startswith("file://"):
+        wp_uri = Path(wp_uri).as_uri()
+    bg_settings.set_string("picture-uri", wp_uri)
+    if picture_options:
+        bg_settings.set_string("picture-options", picture_options)
+    try:
+        raw_val = bg_settings.get_value("picture-uri-list")
+        if raw_val.get_type_string() == "aa{sv}":
+            entries = raw_val.unpack()
+            if not entries:
+                entries = [
+                    {
+                        "picture-uri": wp_uri,
+                        "picture-options": picture_options or bg_settings.get_string("picture-options") or "zoom",
+                        "color-shading-type": "solid",
+                        "primary-color": "#000000",
+                        "secondary-color": "#000000",
+                    }
+                ]
+            else:
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        entry["picture-uri"] = wp_uri
+                        if picture_options:
+                            entry["picture-options"] = picture_options
+            packed = [
+                {k: GLib.Variant("s", str(v)) for k, v in entry.items()}
+                for entry in entries
+                if isinstance(entry, dict)
+            ]
+            bg_settings.set_value("picture-uri-list", GLib.Variant("aa{sv}", packed))
+    except Exception:
+        pass
 
 
 def _uri_to_path(uri: str) -> Path | None:
@@ -1304,6 +1362,418 @@ def build_appearance_page() -> Gtk.Widget:
         simple_group.add_row(auto_accent_row)
         page.add_group(simple_group)
 
+        # --- Saved Custom Styles (Presets / Constellations) ---
+        def _load_saved_styles() -> list[dict]:
+            if not CUSTOM_STYLES_FILE.is_file():
+                return []
+            try:
+                data = json.loads(CUSTOM_STYLES_FILE.read_text(encoding="utf-8"))
+                return data if isinstance(data, list) else []
+            except Exception:
+                return []
+
+        def _save_saved_styles(items: list[dict]) -> None:
+            try:
+                CUSTOM_STYLES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                CUSTOM_STYLES_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+
+        def _current_accent_hex() -> str:
+            for entry in styles.get(state["family"], {}).get(state["mode"], []):
+                if entry.get("name") == state["variant"]:
+                    return entry.get("color", "#199ca8")
+            return "#199ca8"
+
+        save_style_btn = Gtk.Button(label="+ Save Global Theme…")
+        save_style_btn.get_style_context().add_class("pill-button")
+
+        saved_styles_group = SettingsGroup("Global Themes", header_suffix=save_style_btn)
+        saved_styles_row = Gtk.ListBoxRow()
+        saved_styles_row.set_activatable(False)
+        saved_styles_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        saved_styles_row.add(saved_styles_box)
+        saved_styles_group.add_row(saved_styles_row)
+
+        def _apply_saved_style(preset: dict) -> None:
+            # Turn off auto-accent so the Global Theme's exact accent & themes stick
+            if auto_accent_row.switch.get_active():
+                updating_ui["flag"] = True
+                auto_accent_row.switch.set_active(False)
+                updating_ui["flag"] = False
+                prefs["auto_accent"] = False
+                _save_prefs(prefs)
+
+            # 1. Restore exact GTK, WM, Cinnamon, Icon, Cursor themes & portal color-scheme
+            if iface and preset.get("gtk_theme"):
+                iface.set_string("gtk-theme", preset["gtk_theme"])
+            if wm_prefs and preset.get("gtk_theme"):
+                wm_prefs.set_string("theme", preset["gtk_theme"])
+            if cinn_theme and preset.get("cinnamon_theme"):
+                cinn_theme.set_string("name", preset["cinnamon_theme"])
+            if iface and preset.get("icon_theme"):
+                iface.set_string("icon-theme", preset["icon_theme"])
+            if iface and preset.get("cursor_theme"):
+                iface.set_string("cursor-theme", preset["cursor_theme"])
+            mode = preset.get("mode", "")
+            if xapp_portal and mode:
+                pmap = {"mixed": "prefer-dark", "dark": "prefer-dark", "light": "prefer-light"}
+                xapp_portal.set_string("color-scheme", pmap.get(mode, "default"))
+
+            # 2. Restore exact wallpaper & aspect (supports both picture-uri and Cinnamon 6.6 picture-uri-list)
+            wp_uri = preset.get("wallpaper_uri", "")
+            if slideshow_settings and wp_uri:
+                if slideshow_settings.get_boolean("slideshow-enabled"):
+                    slideshow_settings.set_boolean("slideshow-enabled", False)
+            if bg_settings and wp_uri:
+                _set_active_wallpaper_uri(bg_settings, wp_uri, preset.get("picture_options"))
+
+            Gio.Settings.sync()
+
+            # 3. Sync the Simplified picker UI without clobbering the exact restored themes
+            fam = preset.get("family", "")
+            var = preset.get("variant", "")
+            if fam in styles and mode in styles[fam]:
+                state["family"] = fam
+                state["mode"] = mode
+                state["variant"] = var
+                rebuild_swatches()
+
+        def _rebuild_saved_styles() -> None:
+            for ch in saved_styles_box.get_children():
+                saved_styles_box.remove(ch)
+
+            items = _load_saved_styles()
+            if not items:
+                lbl = Gtk.Label(
+                    label="No global themes saved yet. Configure your wallpaper, theme, icons, and accent color, then click '+ Save Global Theme…'."
+                )
+                lbl.set_xalign(0)
+                lbl.set_line_wrap(True)
+                lbl.get_style_context().add_class("row-subtitle")
+                saved_styles_box.pack_start(lbl, False, False, 4)
+                saved_styles_box.show_all()
+                return
+
+            sflow = Gtk.FlowBox()
+            sflow.set_valign(Gtk.Align.START)
+            sflow.set_min_children_per_line(3)
+            sflow.set_max_children_per_line(3)
+            sflow.set_homogeneous(True)
+            sflow.set_selection_mode(Gtk.SelectionMode.NONE)
+            sflow.set_row_spacing(10)
+            sflow.set_column_spacing(10)
+
+            for idx, preset in enumerate(items):
+                overlay = Gtk.Overlay()
+                btn = Gtk.Button()
+                btn.get_style_context().add_class("saved-style-card")
+                btn.connect("clicked", lambda _b, pr=preset: _apply_saved_style(pr))
+
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                wp_p = _uri_to_path(preset.get("wallpaper_uri", ""))
+                if wp_p and wp_p.is_file():
+                    thumb = _make_wallpaper_tile_image(wp_p)
+                else:
+                    thumb = Gtk.Image.new_from_icon_name("preferences-desktop-wallpaper-symbolic", Gtk.IconSize.DIALOG)
+                    thumb.set_size_request(168, 104)
+                vb.pack_start(thumb, False, False, 0)
+
+                meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                meta_row.set_valign(Gtk.Align.CENTER)
+
+                dot = Gtk.Box()
+                dot.set_valign(Gtk.Align.CENTER)
+                dot.get_style_context().add_class("saved-style-dot")
+                hex_c = preset.get("accent_color", "#199ca8")
+                dprov = Gtk.CssProvider()
+                dprov.load_from_data(f".saved-style-dot {{ background-color: {hex_c}; }}".encode())
+                dot.get_style_context().add_provider(dprov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+                meta_row.pack_start(dot, False, False, 0)
+
+                tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                nl = Gtk.Label(label=preset.get("name", "Custom Style"))
+                nl.set_xalign(0)
+                nl.set_ellipsize(3)
+                nl.get_style_context().add_class("row-title")
+                mode_lbl = str(preset.get("mode", "")).capitalize()
+                fam_lbl = preset.get("family", "")
+                sl = Gtk.Label(label=" • ".join(p for p in (fam_lbl, mode_lbl) if p))
+                sl.set_xalign(0)
+                sl.set_ellipsize(3)
+                sl.get_style_context().add_class("row-subtitle")
+                tbox.pack_start(nl, False, False, 0)
+                tbox.pack_start(sl, False, False, 0)
+                meta_row.pack_start(tbox, True, True, 0)
+                vb.pack_start(meta_row, False, False, 0)
+
+                btn.add(vb)
+                overlay.add(btn)
+
+                # Top-right overlay: Edit + Delete buttons
+                ov_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                ov_btns.set_halign(Gtk.Align.END)
+                ov_btns.set_valign(Gtk.Align.START)
+                ov_btns.set_margin_end(10)
+                ov_btns.set_margin_top(10)
+
+                edit_btn = Gtk.Button()
+                edit_btn.set_tooltip_text("Edit global theme")
+                edit_btn.get_style_context().add_class("wallpaper-remove-btn")
+                edit_ico = Gtk.Image.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.MENU)
+                edit_ico.set_pixel_size(12)
+                edit_btn.add(edit_ico)
+
+                def _edit_preset(_b: Gtk.Button, i: int = idx, pr: dict = preset) -> None:
+                    parent = page.get_toplevel()
+                    dlg = Gtk.Dialog(
+                        title=f"Edit Global Theme — {pr.get('name', 'Theme')}",
+                        transient_for=parent if isinstance(parent, Gtk.Window) else None,
+                        modal=True,
+                    )
+                    dlg.add_buttons(
+                        Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                        "Save", Gtk.ResponseType.OK,
+                    )
+                    dlg.set_default_size(420, -1)
+                    area = dlg.get_content_area()
+                    area.set_spacing(10)
+                    area.set_margin_top(12)
+                    area.set_margin_bottom(12)
+                    area.set_margin_start(14)
+                    area.set_margin_end(14)
+
+                    name_ent = Gtk.Entry()
+                    name_ent.set_text(pr.get("name", ""))
+                    name_ent.set_activates_default(True)
+
+                    wp_state = {"uri": pr.get("wallpaper_uri", "")}
+                    wp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    wp_lbl = Gtk.Label(
+                        label=Path(_uri_to_path(wp_state["uri"])).name if _uri_to_path(wp_state["uri"]) else "No wallpaper"
+                    )
+                    wp_lbl.set_xalign(0)
+                    wp_lbl.set_ellipsize(3)
+                    wp_lbl.get_style_context().add_class("row-subtitle")
+                    wp_pick_btn = Gtk.Button(label="Choose…")
+                    wp_pick_btn.get_style_context().add_class("pill-button")
+
+                    def _pick_wp(_btn: Gtk.Button) -> None:
+                        fdlg = Gtk.FileChooserDialog(
+                            title="Choose Wallpaper for Style",
+                            parent=dlg,
+                            action=Gtk.FileChooserAction.OPEN,
+                        )
+                        fdlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+                        flt = Gtk.FileFilter()
+                        flt.set_name("Images")
+                        for pat in ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp"):
+                            flt.add_pattern(pat)
+                        fdlg.add_filter(flt)
+                        if fdlg.run() == Gtk.ResponseType.OK and fdlg.get_filename():
+                            chosen_p = Path(fdlg.get_filename())
+                            wp_state["uri"] = chosen_p.as_uri()
+                            wp_lbl.set_text(chosen_p.name)
+                        fdlg.destroy()
+
+                    wp_pick_btn.connect("clicked", _pick_wp)
+                    wp_row.pack_start(wp_lbl, True, True, 0)
+                    wp_row.pack_end(wp_pick_btn, False, False, 0)
+
+                    # Mode selector
+                    mode_cb = Gtk.ComboBoxText()
+                    for mk, ml in [("light", "Light"), ("mixed", "Mixed"), ("dark", "Dark")]:
+                        mode_cb.append(mk, ml)
+                    mode_cb.set_active_id(pr.get("mode", "dark"))
+
+                    # Update snapshot checkbox
+                    snap_chk = Gtk.CheckButton(label="Update theme & wallpaper to match current desktop")
+                    snap_chk.set_active(False)
+
+                    for lbl_txt, w in [
+                        ("Style Name", name_ent),
+                        ("Mode", mode_cb),
+                        ("Wallpaper", wp_row),
+                    ]:
+                        l = Gtk.Label(label=lbl_txt)
+                        l.set_xalign(0)
+                        area.pack_start(l, False, False, 0)
+                        area.pack_start(w, False, False, 0)
+                    area.pack_start(snap_chk, False, False, 4)
+
+                    dlg.set_default_response(Gtk.ResponseType.OK)
+                    dlg.show_all()
+
+                    if dlg.run() == Gtk.ResponseType.OK:
+                        cur = _load_saved_styles()
+                        if 0 <= i < len(cur):
+                            new_name = name_ent.get_text().strip() or cur[i].get("name", "Custom Style")
+                            if snap_chk.get_active():
+                                cur[i].update(
+                                    {
+                                        "name": new_name,
+                                        "family": state["family"],
+                                        "mode": state["mode"],
+                                        "variant": state["variant"],
+                                        "accent_color": _current_accent_hex(),
+                                        "wallpaper_uri": _get_active_wallpaper_uri(bg_settings) or wp_state["uri"],
+                                        "gtk_theme": iface.get_string("gtk-theme") if iface else "",
+                                        "cinnamon_theme": cinn_theme.get_string("name") if cinn_theme else "",
+                                        "icon_theme": iface.get_string("icon-theme") if iface else "",
+                                        "cursor_theme": iface.get_string("cursor-theme") if iface else "",
+                                    }
+                                )
+                            else:
+                                cur[i]["name"] = new_name
+                                cur[i]["mode"] = mode_cb.get_active_id() or cur[i].get("mode", "dark")
+                                cur[i]["wallpaper_uri"] = wp_state["uri"]
+                            _save_saved_styles(cur)
+                            _rebuild_saved_styles()
+                    dlg.destroy()
+
+                edit_btn.connect("clicked", _edit_preset)
+
+                rm_btn = Gtk.Button()
+                rm_btn.set_tooltip_text("Delete global theme")
+                rm_btn.get_style_context().add_class("wallpaper-remove-btn")
+                rm_ico = Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+                rm_ico.set_pixel_size(12)
+                rm_btn.add(rm_ico)
+
+                def _delete_preset(_b: Gtk.Button, i: int = idx) -> None:
+                    cur = _load_saved_styles()
+                    if 0 <= i < len(cur):
+                        cur.pop(i)
+                        _save_saved_styles(cur)
+                        _rebuild_saved_styles()
+
+                rm_btn.connect("clicked", _delete_preset)
+                ov_btns.pack_start(edit_btn, False, False, 0)
+                ov_btns.pack_start(rm_btn, False, False, 0)
+                overlay.add_overlay(ov_btns)
+                sflow.add(overlay)
+
+            saved_styles_box.pack_start(sflow, False, False, 0)
+            saved_styles_box.show_all()
+
+        def _on_save_current_style(_b: Gtk.Button) -> None:
+            parent = page.get_toplevel()
+            dlg = Gtk.Dialog(
+                title="Save Global Theme",
+                transient_for=parent if isinstance(parent, Gtk.Window) else None,
+                modal=True,
+            )
+            dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Save Theme", Gtk.ResponseType.OK)
+            dlg.set_default_size(420, -1)
+            area = dlg.get_content_area()
+            area.set_spacing(10)
+            area.set_margin_top(12)
+            area.set_margin_bottom(12)
+            area.set_margin_start(14)
+            area.set_margin_end(14)
+
+            summary = f"{state['family']} • {state['mode'].capitalize()} • {state['variant'].capitalize()}"
+            info_lbl = Gtk.Label(label=f"Saves {summary} along with the selected wallpaper below.")
+            info_lbl.set_xalign(0)
+            info_lbl.set_line_wrap(True)
+            info_lbl.get_style_context().add_class("row-subtitle")
+
+            ent = Gtk.Entry()
+            ent.set_placeholder_text("Style name (e.g. Sunset Dark)")
+            ent.set_activates_default(True)
+
+            cur_uri = _get_active_wallpaper_uri(bg_settings)
+            wp_state = {"uri": cur_uri}
+            cur_wp_path = _uri_to_path(cur_uri)
+
+            wp_preview_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            wp_preview_box.set_valign(Gtk.Align.CENTER)
+            wp_img_holder = Gtk.Box()
+            wp_lbl = Gtk.Label(label=cur_wp_path.name if cur_wp_path else "No wallpaper selected")
+            wp_lbl.set_xalign(0)
+            wp_lbl.set_ellipsize(3)
+            wp_lbl.get_style_context().add_class("row-subtitle")
+
+            def _set_save_preview(uri: str) -> None:
+                for c in wp_img_holder.get_children():
+                    wp_img_holder.remove(c)
+                p = _uri_to_path(uri)
+                if p and p.is_file():
+                    wp_img_holder.pack_start(_make_wallpaper_tile_image(p), False, False, 0)
+                    wp_lbl.set_text(p.name)
+                else:
+                    ico = Gtk.Image.new_from_icon_name("preferences-desktop-wallpaper-symbolic", Gtk.IconSize.DIALOG)
+                    ico.set_size_request(168, 104)
+                    wp_img_holder.pack_start(ico, False, False, 0)
+                    wp_lbl.set_text("No wallpaper selected")
+                wp_img_holder.show_all()
+
+            _set_save_preview(cur_uri)
+
+            wp_choose_btn = Gtk.Button(label="Choose…")
+            wp_choose_btn.set_valign(Gtk.Align.CENTER)
+            wp_choose_btn.get_style_context().add_class("pill-button")
+
+            def _pick_save_wp(_btn: Gtk.Button) -> None:
+                fdlg = Gtk.FileChooserDialog(
+                    title="Choose Wallpaper for Style",
+                    parent=dlg,
+                    action=Gtk.FileChooserAction.OPEN,
+                )
+                fdlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+                flt = Gtk.FileFilter()
+                flt.set_name("Images")
+                for pat in ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp"):
+                    flt.add_pattern(pat)
+                fdlg.add_filter(flt)
+                if fdlg.run() == Gtk.ResponseType.OK and fdlg.get_filename():
+                    wp_state["uri"] = Path(fdlg.get_filename()).as_uri()
+                    _set_save_preview(wp_state["uri"])
+                fdlg.destroy()
+
+            wp_choose_btn.connect("clicked", _pick_save_wp)
+            wp_preview_box.pack_start(wp_img_holder, False, False, 0)
+            wp_meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            wp_meta.set_valign(Gtk.Align.CENTER)
+            wp_meta.pack_start(wp_lbl, False, False, 0)
+            wp_meta.pack_start(wp_choose_btn, False, False, 0)
+            wp_preview_box.pack_start(wp_meta, True, True, 0)
+
+            area.pack_start(info_lbl, False, False, 0)
+            area.pack_start(Gtk.Label(label="Style Name", xalign=0), False, False, 0)
+            area.pack_start(ent, False, False, 0)
+            area.pack_start(Gtk.Label(label="Wallpaper", xalign=0), False, False, 0)
+            area.pack_start(wp_preview_box, False, False, 0)
+            dlg.set_default_response(Gtk.ResponseType.OK)
+            dlg.show_all()
+
+            if dlg.run() == Gtk.ResponseType.OK:
+                sname = ent.get_text().strip()
+                if sname:
+                    cur = _load_saved_styles()
+                    cur.insert(
+                        0,
+                        {
+                            "name": sname,
+                            "family": state["family"],
+                            "mode": state["mode"],
+                            "variant": state["variant"],
+                            "accent_color": _current_accent_hex(),
+                            "wallpaper_uri": wp_state["uri"],
+                            "picture_options": bg_settings.get_string("picture-options") if bg_settings else "zoom",
+                            "gtk_theme": iface.get_string("gtk-theme") if iface else "",
+                            "cinnamon_theme": cinn_theme.get_string("name") if cinn_theme else "",
+                            "icon_theme": iface.get_string("icon-theme") if iface else "",
+                            "cursor_theme": iface.get_string("cursor-theme") if iface else "",
+                        },
+                    )
+                    _save_saved_styles(cur)
+                    _rebuild_saved_styles()
+            dlg.destroy()
+
+        save_style_btn.connect("clicked", _on_save_current_style)
+        _rebuild_saved_styles()
+
     # --- Advanced Theme Settings (dedicated sub-page with Themes + Add/Remove) ---
     adv_page = SettingsPage(
         "Advanced Theme Settings",
@@ -1438,6 +1908,9 @@ def build_appearance_page() -> Gtk.Widget:
         theme_grid.attach(card, idx % 2, idx // 2, 1, 1)
 
     adv_group.pack_start(theme_grid, False, False, 0)
+    if styles:
+        saved_styles_group.set_margin_top(12)
+        adv_group.pack_start(saved_styles_group, False, False, 0)
 
     def _refresh_theme_dropdowns() -> None:
         if gtk_picker_page is not None:
