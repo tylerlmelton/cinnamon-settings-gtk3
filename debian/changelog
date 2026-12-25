@@ -1,0 +1,9 @@
+cinnamon-settings-modern (1.1.0-1) noble; urgency=medium
+
+  * Release v1.1.0: Top-level Flatpak Permissions page with full Flatseal parity.
+  * Clean up legacy settings menu entries, remove --classic fallback, and add
+    Flatpak Permissions desktop shortcut.
+  * Fix New Window Placement by binding to org.cinnamon.muffin placement-mode.
+  * Add Debian source packaging for Launchpad PPA autobuilds.
+
+ -- Tyler Melton <tylerlmelton@gmail.com>  Fri, 25 Dec 2026 12:04:00 -0600

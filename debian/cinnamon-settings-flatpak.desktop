@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Flatpak Permissions
+Comment=Manage Flatpak application sandbox permissions and overrides
+Exec=cinnamon-settings flatpak
+Icon=security-medium-symbolic
+Terminal=false
+Type=Application
+Categories=Settings;System;
+OnlyShowIn=X-Cinnamon;
+Keywords=Flatpak;Flatseal;Permissions;Sandbox;Overrides;Portals;

@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+DIVERT_DIR="/usr/share/cinnamon-settings-modern/diverted-desktops"
+if [ "$1" = "install" ] || [ "$1" = "upgrade" ]; then
+    dpkg-divert --package cinnamon-settings-modern --add --rename \
+        --divert /usr/bin/cinnamon-settings.orig /usr/bin/cinnamon-settings
+
+    mkdir -p "$DIVERT_DIR"
+    for f in /usr/share/applications/cinnamon-settings-*.desktop; do
+        [ -e "$f" ] || continue
+        base="$(basename "$f")"
+        case "$base" in
+            cinnamon-settings-users.desktop|cinnamon-settings-flatpak.desktop)
+                continue
+                ;;
+        esac
+        dpkg-divert --package cinnamon-settings-modern --add --rename \
+            --divert "$DIVERT_DIR/$base" "$f"
+    done
+fi
+
+#DEBHELPER#

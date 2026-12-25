@@ -1,0 +1,21 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	# Pure Python application; bytecode is compiled during install
+
+override_dh_auto_test:
+	# Skip modifying source tree during test phase
+
+override_dh_auto_install:
+	install -d debian/cinnamon-settings-modern/usr/share/cinnamon-settings-modern
+	install -m 644 main.py pages.py widgets.py spices.py flatpak_permissions.py style.css \
+		debian/cinnamon-settings-modern/usr/share/cinnamon-settings-modern/
+	python3 -m compileall -q -d /usr/share/cinnamon-settings-modern \
+		debian/cinnamon-settings-modern/usr/share/cinnamon-settings-modern
+	install -D -m 755 debian/cinnamon-settings.sh \
+		debian/cinnamon-settings-modern/usr/bin/cinnamon-settings
+	install -D -m 644 debian/cinnamon-settings-flatpak.desktop \
+		debian/cinnamon-settings-modern/usr/share/applications/cinnamon-settings-flatpak.desktop

@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+DIVERT_DIR="/usr/share/cinnamon-settings-modern/diverted-desktops"
+if [ "$1" = "remove" ] || [ "$1" = "purge" ] || [ "$1" = "abort-install" ] || [ "$1" = "disappear" ]; then
+    dpkg-divert --package cinnamon-settings-modern --remove --rename \
+        --divert /usr/bin/cinnamon-settings.orig /usr/bin/cinnamon-settings
+
+    if [ -d "$DIVERT_DIR" ]; then
+        for f in "$DIVERT_DIR"/cinnamon-settings-*.desktop; do
+            [ -e "$f" ] || continue
+            base="$(basename "$f")"
+            dpkg-divert --package cinnamon-settings-modern --remove --rename \
+                --divert "$DIVERT_DIR/$base" "/usr/share/applications/$base"
+        done
+        rmdir --ignore-fail-on-non-empty "$DIVERT_DIR" 2>/dev/null || true
+    fi
+
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+    fi
+fi
+
+#DEBHELPER#
