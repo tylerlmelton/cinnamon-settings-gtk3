@@ -1,5 +1,9 @@
 # Cinnamon System Settings (Modern GTK3)
 
+[![Download Latest Release](https://img.shields.io/badge/Download-Latest%20Release-35a854?style=for-the-badge&logo=github&logoColor=white)](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases/latest)
+[![Installation](https://img.shields.io/badge/Install-Instructions-0c75de?style=for-the-badge&logo=linuxmint&logoColor=white)](#installation)
+[![Launchpad PPA](https://img.shields.io/badge/Ubuntu%20PPA-modern--cinnamon-e95420?style=for-the-badge&logo=ubuntu&logoColor=white)](https://launchpad.net/~tylerlmelton/+archive/ubuntu/modern-cinnamon)
+
 A modern, card-based **System Settings** replacement for **Linux Mint / Cinnamon**, written in Python + GTK3 (`PyGObject`) with native Cinnamon theme integration (`Mint-Y`, `Mint-L`, `Mint-X`, and community GTK3 themes), live two-way `Gio.Settings` bindings, and drop-in `cinnamon-settings <module>` CLI compatibility.
 
 ---
@@ -32,7 +36,23 @@ A modern, card-based **System Settings** replacement for **Linux Mint / Cinnamon
 
 ## Installation
 
-### Option 1: Debian Package (`.deb`) — Drop-in Replacement
+### Option 1: Ubuntu / Linux Mint PPA (Recommended — Automatic Updates)
+Add the [modern-cinnamon Launchpad PPA](https://launchpad.net/~tylerlmelton/+archive/ubuntu/modern-cinnamon) and install `cinnamon-settings-modern`:
+
+```bash
+sudo add-apt-repository ppa:tylerlmelton/modern-cinnamon
+sudo apt update
+sudo apt install cinnamon-settings-modern
+```
+
+- Automatically receives updates through `apt` / Update Manager.
+- Uses `dpkg-divert` to cleanly replace `/usr/bin/cinnamon-settings` without breaking Cinnamon upgrades (no `--classic` fallback), hides redundant legacy `cinnamon-settings-*.desktop` sub-module menu entries (keeping **System Settings** and **Users and Groups**), and adds a dedicated **Flatpak Permissions** menu shortcut.
+- Uninstall cleanly anytime to restore the original settings app and menu entries:
+  ```bash
+  sudo apt remove cinnamon-settings-modern
+  ```
+
+### Option 2: Debian Package (`.deb`) — Drop-in Replacement
 Download `cinnamon-settings-modern_1.2.0_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
 
 ```bash
@@ -46,7 +66,7 @@ sudo apt install ./cinnamon-settings-modern_1.2.0_all.deb
   sudo apt remove cinnamon-settings-modern
   ```
 
-### Option 2: AppImage (Portable)
+### Option 3: AppImage (Portable)
 Download `CinnamonSettings-GTK3-1.2.0-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
 
 ```bash
@@ -54,7 +74,7 @@ chmod +x CinnamonSettings-GTK3-1.2.0-x86_64.AppImage
 ./CinnamonSettings-GTK3-1.2.0-x86_64.AppImage
 ```
 
-### Option 3: Run from Source
+### Option 4: Run from Source
 ```bash
 git clone https://github.com/tylerlmelton/cinnamon-settings-gtk3.git
 cd cinnamon-settings-gtk3
