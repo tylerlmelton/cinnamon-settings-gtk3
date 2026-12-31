@@ -65,6 +65,7 @@ SETTINGS_SEARCH_INDEX: list[tuple[str, str, str, str, str | None, str]] = [
     ("Languages & Input Method", "Preferences › Language & Input", "preferences-desktop-locale-symbolic", "preferences", "language", "language locale region input method fcitx ibus unicode mintlocale"),
     ("Notifications", "Preferences › Notifications", "preferences-system-notifications-symbolic", "preferences", "notifications", "notifications alert banner popup bottom fullscreen fade duration"),
     ("Panel Auto-Hide, Height & Edit Mode", "Preferences › Panel", "view-continuous-symbolic", "preferences", "panel", "panel autohide height delay edit mode barriers"),
+    ("Taskbar Alignment (Left / Windows 11 Center)", "Preferences › Panel", "view-continuous-symbolic", "preferences", "panel", "taskbar alignment windows 11 center left classic panel layout"),
     ("Preferred / Default Applications", "Preferences › Preferred Apps", "application-x-executable-symbolic", "preferences", "preferred", "default preferred applications browser web mail text music video photos pdf"),
     ("Screensaver & Lock Screen", "Preferences › Screensaver", "preferences-desktop-screensaver-symbolic", "preferences", "screensaver", "screensaver lock screen idle delay clock album art away message"),
     ("Startup Applications", "Preferences › Startup Apps", "system-run-symbolic", "preferences", "startup", "startup autostart login boot apps"),

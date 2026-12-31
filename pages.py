@@ -8,10 +8,12 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import urllib.parse
 import zoneinfo
@@ -4299,7 +4301,347 @@ def build_preferences_page() -> Gtk.Stack:
             items.append(f"{panel_id}:{new_val}")
         cinn_panel.set_strv(key, items)
 
+    # ---- Taskbar Alignment (Windows 11 Center vs. Left Classic) ----
+    _TA_DEFAULT_TASKBAR_UUIDS = (
+        "eleven-menu@tylerlmelton",
+        "fluent-window-list@tylerlmelton",
+        "menu@cinnamon.org",
+        "cinnamenu@json",
+        "Cinnamenu@json",
+        "starkmenu@nilesh",
+        "panel-launchers@cinnamon.org",
+        "grouped-window-list@cinnamon.org",
+        "window-list@cinnamon.org",
+    )
+    _TA_DEFAULT_WIN11_LEFT_UUIDS = ("fluent-weather@tylerlmelton",)
+    _TA_ELEVEN_MENU_UUID = "eleven-menu@tylerlmelton"
+    _TA_FLUENT_WEATHER_UUID = "fluent-weather@tylerlmelton"
+    _TA_CONFIG_DIR = os.path.expanduser("~/.config/fluent-panel-settings")
+    _TA_CONFIG_FILE = os.path.join(_TA_CONFIG_DIR, "config.json")
+    _TA_BACKUP_DIR = os.path.join(_TA_CONFIG_DIR, "spice-backups")
+    _TA_SPICES_CFG_ROOT = os.path.expanduser("~/.config/cinnamon/spices")
+
+    def _ta_load_config() -> dict:
+        if os.path.isfile(_TA_CONFIG_FILE):
+            try:
+                with open(_TA_CONFIG_FILE, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _ta_parse_specs(specs):
+        out = []
+        for spec in specs:
+            parts = spec.split(":")
+            if len(parts) == 5:
+                panel, zone, order_s, uuid, inst = parts
+            elif len(parts) == 4:
+                panel, zone, order_s, uuid = parts
+                inst = None
+            else:
+                continue
+            try:
+                order = int(order_s)
+            except ValueError:
+                order = 0
+            out.append([panel, zone, order, uuid, inst])
+        return out
+
+    def _ta_to_spec(item) -> str:
+        panel, zone, order, uuid, inst = item
+        if inst is not None:
+            return f"{panel}:{zone}:{order}:{uuid}:{inst}"
+        return f"{panel}:{zone}:{order}:{uuid}"
+
+    def _ta_reindex(items):
+        grouped = {}
+        key_order = []
+        for it in items:
+            k = (it[0], it[1])
+            if k not in grouped:
+                grouped[k] = []
+                key_order.append(k)
+            grouped[k].append(it)
+        res = []
+        for k in key_order:
+            s = sorted(grouped[k], key=lambda x: x[2])
+            for idx, it in enumerate(s):
+                res.append([it[0], it[1], idx, it[3], it[4]])
+        return res
+
+    def _ta_compute_aligned(specs, alignment: str, panel: str, taskbar_uuids):
+        target_set = set(taskbar_uuids)
+        items = _ta_parse_specs(specs)
+        moved, staying = [], []
+        for it in items:
+            if it[0] == panel and it[3] in target_set and it[1] in ("left", "center"):
+                moved.append(it)
+            else:
+                staying.append(it)
+        zrank = {"left": 0, "center": 1}
+        moved.sort(key=lambda x: (zrank.get(x[1], 2), x[2]))
+        updated_moved = [[it[0], alignment, idx, it[3], it[4]] for idx, it in enumerate(moved)]
+        offset = len(updated_moved)
+        shifted = []
+        for it in staying:
+            if it[0] == panel and it[1] == alignment:
+                shifted.append([it[0], it[1], it[2] + offset, it[3], it[4]])
+            else:
+                shifted.append(it)
+        return [_ta_to_spec(it) for it in _ta_reindex(updated_moved + shifted)]
+
+    def _ta_next_inst_id(items) -> str:
+        max_id = -1
+        for it in items:
+            if it[4] is None:
+                continue
+            try:
+                v = int(it[4])
+                if v > max_id:
+                    max_id = v
+            except ValueError:
+                pass
+        return str(max_id + 1)
+
+    def _ta_build_win11(specs, panel: str, taskbar_uuids, left_uuids):
+        centered = _ta_compute_aligned(specs, "center", panel, taskbar_uuids)
+        items = _ta_parse_specs(centered)
+        left_list = list(left_uuids)
+        left_set = set(left_list)
+        existing_by_uuid = {}
+        others = []
+        for it in items:
+            if it[0] == panel and it[3] in left_set and it[3] not in existing_by_uuid:
+                existing_by_uuid[it[3]] = it
+            else:
+                others.append(it)
+        pinned = []
+        all_for_id = list(items)
+        for idx, uuid in enumerate(left_list):
+            if uuid in existing_by_uuid:
+                src = existing_by_uuid[uuid]
+                pinned.append([panel, "left", idx, uuid, src[4]])
+            else:
+                nid = _ta_next_inst_id(all_for_id)
+                created = [panel, "left", idx, uuid, nid]
+                pinned.append(created)
+                all_for_id.append(created)
+        offset = len(pinned)
+        shifted = []
+        for it in others:
+            if it[0] == panel and it[1] == "left":
+                shifted.append([it[0], it[1], it[2] + offset, it[3], it[4]])
+            else:
+                shifted.append(it)
+        return [_ta_to_spec(it) for it in _ta_reindex(pinned + shifted)]
+
+    def _ta_build_left_classic(specs, panel: str, taskbar_uuids, win11_left_uuids):
+        win11_only = set(win11_left_uuids)
+        filtered = [
+            _ta_to_spec(it)
+            for it in _ta_parse_specs(specs)
+            if not (it[0] == panel and it[3] in win11_only)
+        ]
+        return _ta_compute_aligned(filtered, "left", panel, taskbar_uuids)
+
+    def _ta_find_spice_files(uuid: str, inst_id=None):
+        cfg_dir = os.path.join(_TA_SPICES_CFG_ROOT, uuid)
+        if not os.path.isdir(cfg_dir):
+            return []
+        cands = []
+        if inst_id is not None:
+            p = os.path.join(cfg_dir, f"{inst_id}.json")
+            if os.path.isfile(p):
+                cands.append(p)
+        single = os.path.join(cfg_dir, f"{uuid}.json")
+        if os.path.isfile(single) and single not in cands:
+            cands.append(single)
+        if not cands:
+            for fn in sorted(os.listdir(cfg_dir)):
+                if fn.endswith(".json"):
+                    cands.append(os.path.join(cfg_dir, fn))
+        return cands
+
+    def _ta_apply_spice_settings(uuid: str, settings_map: dict, inst_id=None) -> None:
+        if not settings_map:
+            return
+        for path in _ta_find_spice_files(uuid, inst_id):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                continue
+            changed = False
+            for k, v in settings_map.items():
+                entry = data.get(k)
+                if isinstance(entry, dict):
+                    entry["value"] = v
+                    changed = True
+            if not changed:
+                continue
+            try:
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=4)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
+
+    def _ta_backup_spice(uuid: str, inst_id=None) -> None:
+        files = _ta_find_spice_files(uuid, inst_id)
+        if not files:
+            return
+        try:
+            os.makedirs(_TA_BACKUP_DIR, exist_ok=True)
+            shutil.copy2(files[0], os.path.join(_TA_BACKUP_DIR, f"{uuid}.json"))
+        except Exception:
+            pass
+
+    def _ta_restore_spice(uuid: str, inst_id=None) -> None:
+        src = os.path.join(_TA_BACKUP_DIR, f"{uuid}.json")
+        if not os.path.isfile(src):
+            return
+        cfg_dir = os.path.join(_TA_SPICES_CFG_ROOT, uuid)
+        try:
+            os.makedirs(cfg_dir, exist_ok=True)
+            fname = f"{inst_id}.json" if inst_id is not None else f"{uuid}.json"
+            shutil.copy2(src, os.path.join(cfg_dir, fname))
+        except Exception:
+            pass
+
+    def _ta_inst_id_for(specs, uuid: str):
+        for it in _ta_parse_specs(specs):
+            if it[3] == uuid:
+                return it[4]
+        return None
+
+    def _ta_detect_alignment() -> str:
+        if cinn_panel is None:
+            return "left"
+        cfg = _ta_load_config()
+        taskbar_uuids = set(cfg.get("taskbar_uuids") or _TA_DEFAULT_TASKBAR_UUIDS)
+        specs = list(cinn_panel.get_strv("enabled-applets"))
+        zones = {
+            it[1]
+            for it in _ta_parse_specs(specs)
+            if it[0] == "panel1" and it[3] in taskbar_uuids and it[1] in ("left", "center")
+        }
+        if zones == {"left"}:
+            return "left"
+        if zones == {"center"}:
+            return "center"
+        return "custom"
+
+    def _ta_apply_alignment(alignment: str) -> None:
+        if cinn_panel is None or alignment not in ("left", "center"):
+            return
+        cfg = _ta_load_config()
+        taskbar_uuids = cfg.get("taskbar_uuids") or _TA_DEFAULT_TASKBAR_UUIDS
+        win11_left_uuids = cfg.get("windows11_left_uuids") or _TA_DEFAULT_WIN11_LEFT_UUIDS
+        current_specs = list(cinn_panel.get_strv("enabled-applets"))
+
+        if alignment == "center":
+            preset = cfg.get("windows11_preset")
+            if isinstance(preset, dict) and preset.get("enabled_applets"):
+                target_specs = list(preset["enabled_applets"])
+                target_exts = preset.get("enabled_extensions")
+                spice_map = preset.get("spice_settings") or {}
+            else:
+                target_specs = _ta_build_win11(current_specs, "panel1", taskbar_uuids, win11_left_uuids)
+                target_exts = None
+                spice_map = {}
+
+            weather_inst = _ta_inst_id_for(target_specs, _TA_FLUENT_WEATHER_UUID)
+            if weather_inst is not None:
+                _ta_restore_spice(_TA_FLUENT_WEATHER_UUID, weather_inst)
+                w_settings = spice_map.get(_TA_FLUENT_WEATHER_UUID)
+                if isinstance(w_settings, dict) and w_settings:
+                    _ta_apply_spice_settings(_TA_FLUENT_WEATHER_UUID, w_settings, weather_inst)
+
+            menu_inst = _ta_inst_id_for(target_specs, _TA_ELEVEN_MENU_UUID)
+            _ta_apply_spice_settings(_TA_ELEVEN_MENU_UUID, {"menu-position": "screen-center"}, menu_inst)
+
+            cinn_panel.set_strv("enabled-applets", target_specs)
+            if isinstance(target_exts, list):
+                cinn_panel.set_strv("enabled-extensions", target_exts)
+
+            if weather_inst is not None:
+                w_settings = spice_map.get(_TA_FLUENT_WEATHER_UUID)
+                if isinstance(w_settings, dict) and w_settings:
+                    GLib.timeout_add(
+                        600,
+                        lambda: (_ta_apply_spice_settings(_TA_FLUENT_WEATHER_UUID, w_settings, weather_inst), False)[1],
+                    )
+        else:
+            cur_weather_inst = _ta_inst_id_for(current_specs, _TA_FLUENT_WEATHER_UUID)
+            if cur_weather_inst is not None:
+                _ta_backup_spice(_TA_FLUENT_WEATHER_UUID, cur_weather_inst)
+
+            preset = cfg.get("left_classic_preset")
+            if isinstance(preset, dict) and preset.get("enabled_applets"):
+                target_specs = list(preset["enabled_applets"])
+                target_exts = preset.get("enabled_extensions")
+            else:
+                target_specs = _ta_build_left_classic(current_specs, "panel1", taskbar_uuids, win11_left_uuids)
+                target_exts = None
+
+            menu_inst = _ta_inst_id_for(target_specs, _TA_ELEVEN_MENU_UUID)
+            _ta_apply_spice_settings(_TA_ELEVEN_MENU_UUID, {"menu-position": "screen-left"}, menu_inst)
+
+            cinn_panel.set_strv("enabled-applets", target_specs)
+            if isinstance(target_exts, list):
+                cinn_panel.set_strv("enabled-extensions", target_exts)
+
     panel_global = SettingsGroup("Panel Options")
+
+    # Taskbar alignment row (Windows 11 Center / Left Classic)
+    ta_combo = Gtk.ComboBoxText()
+    ta_combo.append("left", "Left (Classic)")
+    ta_combo.append("center", "Center (Windows 11)")
+    _cur_align = _ta_detect_alignment()
+    if _cur_align == "custom":
+        ta_combo.append("custom", "Custom")
+    ta_combo.set_active_id(_cur_align)
+    _ta_suppress = [False]
+
+    def _on_ta_changed(cb):
+        if _ta_suppress[0]:
+            return
+        aid = cb.get_active_id()
+        if aid in ("left", "center"):
+            _ta_apply_alignment(aid)
+
+    ta_combo.connect("changed", _on_ta_changed)
+    if cinn_panel is not None:
+        def _on_applets_external_change(_s, _k):
+            _ta_suppress[0] = True
+            try:
+                detected = _ta_detect_alignment()
+                if detected == "custom" and ta_combo.get_active_id() != "custom":
+                    pass
+                elif detected in ("left", "center"):
+                    ta_combo.set_active_id(detected)
+            finally:
+                _ta_suppress[0] = False
+        cinn_panel.connect("changed::enabled-applets", _on_applets_external_change)
+
+    ta_row = Gtk.ListBoxRow()
+    ta_row.set_activatable(False)
+    ta_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+    ta_lbl = Gtk.Label(label="Taskbar alignment")
+    ta_lbl.set_xalign(0)
+    ta_lbl.get_style_context().add_class("row-title")
+    ta_hbox.pack_start(ta_lbl, True, True, 0)
+    ta_combo.set_valign(Gtk.Align.CENTER)
+    ta_hbox.pack_end(ta_combo, False, False, 0)
+    ta_row.add(ta_hbox)
+    panel_global.add_row(ta_row)
     panel_global.add_row(
         SwitchRow(
             "Panel Edit Mode",

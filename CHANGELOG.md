@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.0 (2026-12-30)
+- **Taskbar Alignment** (*Preferences → Panel*):
+  - Added a **Taskbar alignment** dropdown to switch between **Left (Classic)** and **Center (Windows 11)** panel layouts.
+  - Supports saved presets from `~/.config/fluent-panel-settings/config.json` (with automatic dynamic fallback), placing `fluent-weather@tylerlmelton` on the left in the Windows 11 layout and automatically backing up/restoring its spice config and settings across switches.
+  - Automatically syncs `eleven-menu@tylerlmelton`'s `menu-position` (`screen-center` ↔ `screen-left`).
+  - Indexed in Home search (*"Taskbar Alignment"*).
+
 ## v1.2.0 (2026-12-25)
 - **Global Themes** (*Appearance → Advanced Theme Settings → Themes*):
   - Save your complete desktop look (wallpaper, picture aspect, theme family, Light/Mixed/Dark mode, accent color, GTK theme, Cinnamon desktop theme, Icon theme, Mouse Pointer, and portal color-scheme) as a one-click **Global Theme** card.
