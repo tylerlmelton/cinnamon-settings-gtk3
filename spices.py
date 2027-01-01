@@ -6,6 +6,7 @@ import concurrent.futures
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -876,6 +877,79 @@ def _reload_cinnamon_xlet(uuid: str, xlet_type: str) -> None:
         pass
 
 
+_VERSION_SUBDIR_RE = re.compile(r"^[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?$")
+_CINNAMON_VER_CACHE: tuple[int, ...] | None = None
+
+
+def _get_cinnamon_version_tuple() -> tuple[int, ...]:
+    """Return the running Cinnamon version as a tuple of ints, cached once."""
+    global _CINNAMON_VER_CACHE
+    if _CINNAMON_VER_CACHE is not None:
+        return _CINNAMON_VER_CACHE
+    ver_str = os.environ.get("CINNAMON_VERSION", "").strip()
+    if not ver_str:
+        try:
+            out = subprocess.check_output(
+                ["cinnamon", "--version"], text=True, stderr=subprocess.DEVNULL, timeout=2
+            ).strip()
+            m = re.search(r"([0-9]+(?:\.[0-9]+)+)", out)
+            if m:
+                ver_str = m.group(1)
+        except Exception:
+            ver_str = ""
+    if ver_str:
+        try:
+            _CINNAMON_VER_CACHE = tuple(int(p) for p in ver_str.split("."))
+            return _CINNAMON_VER_CACHE
+        except ValueError:
+            pass
+    _CINNAMON_VER_CACHE = (999,)
+    return _CINNAMON_VER_CACHE
+
+
+def _find_spice_version_subdir(entry: Path) -> Path:
+    """Resolve the active version subdirectory for multi-versioned Spices."""
+    cinn_ver = _get_cinnamon_version_tuple()
+    best_ver: tuple[int, ...] | None = None
+    best_dir: Path | None = None
+    try:
+        for child in entry.iterdir():
+            if not child.is_dir() or not _VERSION_SUBDIR_RE.match(child.name):
+                continue
+            try:
+                ver = tuple(int(p) for p in child.name.split("."))
+            except ValueError:
+                continue
+            if ver <= cinn_ver and (best_ver is None or ver > best_ver):
+                best_ver = ver
+                best_dir = child
+    except OSError:
+        pass
+    return best_dir if best_dir is not None else entry
+
+
+def _resolve_spice_settings(entry: Path, ext_cfg: str) -> tuple[bool, Path]:
+    """Return (has_settings, active_dir) supporting multi-versioned Spices."""
+    active_dir = _find_spice_version_subdir(entry)
+    has_settings = (
+        (active_dir / "settings-schema.json").is_file()
+        or (entry / "settings-schema.json").is_file()
+        or bool(ext_cfg)
+    )
+    return has_settings, active_dir
+
+
+def _resolve_ext_cfg_cmd(item: dict[str, Any], ext_cfg: str) -> list[str]:
+    """Resolve an external-configuration-app command in active version subdir or root."""
+    for base_key in ("active_path", "path"):
+        base = item.get(base_key)
+        if base:
+            cfg_path = Path(base) / ext_cfg
+            if cfg_path.is_file():
+                return [str(cfg_path)]
+    return [ext_cfg]
+
+
 def _discover_installed_applets() -> dict[str, dict[str, Any]]:
     """Discover installed Cinnamon applets from system and user directories."""
     applets: dict[str, dict[str, Any]] = {}
@@ -903,7 +977,7 @@ def _discover_installed_applets() -> dict[str, dict[str, Any]]:
             except (TypeError, ValueError):
                 max_inst = 1
             ext_cfg = meta.get("external-configuration-app") or ""
-            has_settings = (entry / "settings-schema.json").is_file() or bool(ext_cfg)
+            has_settings, active_dir = _resolve_spice_settings(entry, ext_cfg)
             applets[uuid] = {
                 "uuid": uuid,
                 "name": meta.get("name") or uuid,
@@ -911,6 +985,7 @@ def _discover_installed_applets() -> dict[str, dict[str, Any]]:
                 "icon": meta.get("icon") or "",
                 "icon_path": str(icon_file) if icon_file.is_file() else None,
                 "path": str(entry),
+                "active_path": str(active_dir),
                 "writable": is_user and os.access(entry, os.W_OK),
                 "is_spice": is_user,
                 "max_instances": max_inst,
@@ -972,8 +1047,7 @@ def _disable_applet(cinn_settings: Gio.Settings | None, uuid: str) -> None:
 def _open_applet_settings(applet: dict[str, Any]) -> None:
     ext_cfg = applet.get("external_config") or ""
     if ext_cfg:
-        cfg_path = Path(applet["path"]) / ext_cfg
-        cmd = [str(cfg_path)] if cfg_path.is_file() else [ext_cfg]
+        cmd = _resolve_ext_cfg_cmd(applet, ext_cfg)
         _launch_command(cmd)
     else:
         _launch_command(["xlet-settings", "applet", applet["uuid"]])
@@ -1548,7 +1622,7 @@ def _discover_installed_desklets() -> dict[str, dict[str, Any]]:
             except (TypeError, ValueError):
                 max_inst = 1
             ext_cfg = meta.get("external-configuration-app") or ""
-            has_settings = (entry / "settings-schema.json").is_file() or bool(ext_cfg)
+            has_settings, active_dir = _resolve_spice_settings(entry, ext_cfg)
             desklets[uuid] = {
                 "uuid": uuid,
                 "name": meta.get("name") or uuid,
@@ -1556,6 +1630,7 @@ def _discover_installed_desklets() -> dict[str, dict[str, Any]]:
                 "icon": meta.get("icon") or "",
                 "icon_path": str(icon_file) if icon_file.is_file() else None,
                 "path": str(entry),
+                "active_path": str(active_dir),
                 "writable": is_user and os.access(entry, os.W_OK),
                 "is_spice": is_user,
                 "max_instances": max_inst,
@@ -1614,8 +1689,7 @@ def _disable_desklet(cinn_settings: Gio.Settings | None, uuid: str) -> None:
 def _open_desklet_settings(desklet: dict[str, Any]) -> None:
     ext_cfg = desklet.get("external_config") or ""
     if ext_cfg:
-        cfg_path = Path(desklet["path"]) / ext_cfg
-        cmd = [str(cfg_path)] if cfg_path.is_file() else [ext_cfg]
+        cmd = _resolve_ext_cfg_cmd(desklet, ext_cfg)
         _launch_command(cmd)
     else:
         _launch_command(["xlet-settings", "desklet", desklet["uuid"]])
@@ -2285,7 +2359,7 @@ def _discover_installed_extensions() -> dict[str, dict[str, Any]]:
             uuid = meta.get("uuid") or entry.name
             icon_file = entry / "icon.png"
             ext_cfg = meta.get("external-configuration-app") or ""
-            has_settings = (entry / "settings-schema.json").is_file() or bool(ext_cfg)
+            has_settings, active_dir = _resolve_spice_settings(entry, ext_cfg)
             extensions[uuid] = {
                 "uuid": uuid,
                 "name": meta.get("name") or uuid,
@@ -2293,6 +2367,7 @@ def _discover_installed_extensions() -> dict[str, dict[str, Any]]:
                 "icon": meta.get("icon") or "",
                 "icon_path": str(icon_file) if icon_file.is_file() else None,
                 "path": str(entry),
+                "active_path": str(active_dir),
                 "writable": is_user and os.access(entry, os.W_OK),
                 "is_spice": is_user,
                 "has_settings": has_settings,
@@ -2325,8 +2400,7 @@ def _set_extension_enabled(cinn_settings: Gio.Settings | None, uuid: str, enable
 def _open_extension_settings(ext: dict[str, Any]) -> None:
     ext_cfg = ext.get("external_config") or ""
     if ext_cfg:
-        cfg_path = Path(ext["path"]) / ext_cfg
-        cmd = [str(cfg_path)] if cfg_path.is_file() else [ext_cfg]
+        cmd = _resolve_ext_cfg_cmd(ext, ext_cfg)
         _launch_command(cmd)
     else:
         _launch_command(["xlet-settings", "extension", ext["uuid"]])

@@ -1,5 +1,5 @@
 Name:           cinnamon-settings-modern
-Version:        1.3.0
+Version:        1.3.1
 Release:        1%{?dist}
 Summary:        Modern GTK3 System Settings for Cinnamon
 
@@ -148,5 +148,8 @@ fi
 %{_datadir}/applications/cinnamon-settings-flatpak.desktop
 
 %changelog
+* Fri Jan 01 2027 Tyler Melton <tylerlmelton@users.noreply.github.com> - 1.3.1-1
+- Fix multi-versioned Spices (e.g. RoundedCorners@klangman) missing Configure button
+
 * Wed Dec 31 2026 Tyler Melton <tylerlmelton@users.noreply.github.com> - 1.3.0-1
 - Initial Fedora COPR RPM package (v1.3.0) with drop-in cinnamon-settings trigger

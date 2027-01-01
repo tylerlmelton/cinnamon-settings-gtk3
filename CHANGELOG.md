@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.1 (2027-01-01)
+- **Spices**: Fixed multi-versioned Applets, Desklets, and Extensions (such as `RoundedCorners@klangman` storing `settings-schema.json` inside a `6.0/` version subdirectory) not showing the **Configure** button or resolving `external-configuration-app` inside the active version subdirectory.
+
 ## v1.3.0 (2026-12-30)
 - **Taskbar Alignment** (*Preferences → Panel*):
   - Added a **Taskbar alignment** dropdown to switch between **Left (Classic)** and **Center (Windows 11)** panel layouts.
