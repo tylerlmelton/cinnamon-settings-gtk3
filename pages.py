@@ -1105,6 +1105,7 @@ def build_appearance_page() -> Gtk.Widget:
         "Choose a theme family, light/mixed/dark style, and accent color, or fine-tune individual themes.",
     )
     iface = safe_settings("org.cinnamon.desktop.interface")
+    cinn_core = safe_settings("org.cinnamon")
     cinn_theme = safe_settings("org.cinnamon.theme")
     wm_prefs = safe_settings("org.cinnamon.desktop.wm.preferences")
     xapp_portal = safe_settings("org.x.apps.portal")
@@ -2066,6 +2067,98 @@ def build_appearance_page() -> Gtk.Widget:
             subtitle="Customize individual themes or add and remove Cinnamon desktop themes",
         )
     )
+
+    # --- Frosted Glass (CinnaFrost extension) ---
+    cinnafrost_uuid = "CinnaFrost@tylerlmelton"
+    cinnafrost_installed = any(
+        (ext_dir / cinnafrost_uuid / "metadata.json").is_file()
+        for ext_dir in (
+            Path.home() / ".local/share/cinnamon/extensions",
+            Path("/usr/share/cinnamon/extensions"),
+        )
+    )
+
+    frosted_row = SwitchRow(
+        "Frosted Glass",
+        subtitle=(
+            "Apply CinnaFrost blur and translucency effects to Cinnamon desktop components"
+            if cinnafrost_installed
+            else "CinnaFrost extension is not installed"
+        ),
+    )
+
+    frosted_cfg_btn = Gtk.Button()
+    frosted_cfg_btn.get_style_context().add_class("pill-button")
+    frosted_cfg_btn.set_tooltip_text("Open CinnaFrost settings")
+    frosted_cfg_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    frosted_cfg_box.pack_start(
+        Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.MENU),
+        False,
+        False,
+        0,
+    )
+    frosted_cfg_box.pack_start(Gtk.Label(label="Settings"), False, False, 0)
+    frosted_cfg_btn.add(frosted_cfg_box)
+
+    def _open_cinnafrost_settings(_btn: Gtk.Button) -> None:
+        try:
+            subprocess.Popen(
+                ["xlet-settings", "extension", cinnafrost_uuid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    frosted_cfg_btn.connect("clicked", _open_cinnafrost_settings)
+    frosted_row.set_suffix(frosted_cfg_btn)
+
+    def _is_cinnafrost_enabled() -> bool:
+        if not cinn_core or not has_key(cinn_core, "enabled-extensions"):
+            return False
+        return any(
+            item.lstrip("!") == cinnafrost_uuid
+            for item in cinn_core.get_strv("enabled-extensions")
+        )
+
+    frost_sync = {"busy": False}
+
+    def _sync_frosted_switch(*_args) -> None:
+        if frost_sync["busy"]:
+            return
+        frost_sync["busy"] = True
+        try:
+            frosted_row.switch.set_active(_is_cinnafrost_enabled())
+        finally:
+            frost_sync["busy"] = False
+
+    def _on_frosted_toggled(sw: Gtk.Switch, _pspec) -> None:
+        if frost_sync["busy"] or not cinn_core or not has_key(cinn_core, "enabled-extensions"):
+            return
+        frost_sync["busy"] = True
+        try:
+            current = list(cinn_core.get_strv("enabled-extensions"))
+            if sw.get_active():
+                if not any(item.lstrip("!") == cinnafrost_uuid for item in current):
+                    current.append(cinnafrost_uuid)
+                    cinn_core.set_strv("enabled-extensions", current)
+            else:
+                kept = [item for item in current if item.lstrip("!") != cinnafrost_uuid]
+                if len(kept) != len(current):
+                    cinn_core.set_strv("enabled-extensions", kept)
+        finally:
+            frost_sync["busy"] = False
+
+    if cinnafrost_installed and cinn_core and has_key(cinn_core, "enabled-extensions"):
+        _sync_frosted_switch()
+        frosted_row.switch.connect("notify::active", _on_frosted_toggled)
+        cinn_core.connect("changed::enabled-extensions", _sync_frosted_switch)
+    else:
+        frosted_row.switch.set_sensitive(False)
+        frosted_cfg_btn.set_sensitive(False)
+
+    adv_nav_group.add_row(frosted_row)
     page.add_group(adv_nav_group)
 
     # --- Background (GNOME Settings style) ---
@@ -2443,8 +2536,6 @@ def build_appearance_page() -> Gtk.Widget:
     page.add_group(font_render_group)
 
     # --- Desktop & Window Effects ---
-    cinn_core = safe_settings("org.cinnamon")
-
     effects_group = SettingsGroup("Desktop & Window Effects")
     master_effects_row = SwitchRow(
         "Enable Desktop Effects",
@@ -4904,7 +4995,7 @@ def build_preferences_page() -> Gtk.Stack:
 
         add_btn = Gtk.Button(label="+ Add…")
         add_btn.get_style_context().add_class("pill-button")
-        add_btn.connect("clicked", lambda _b: _open_add_startup_dialog())
+        add_btn.connect("clicked", lambda _b: _open_startup_dialog())
 
         grp = SettingsGroup("Startup Applications", header_suffix=add_btn)
         entries: list[Path] = []
@@ -4974,6 +5065,13 @@ def build_preferences_page() -> Gtk.Stack:
 
                 sw.connect("notify::active", lambda s, _p, fn=_on_toggle: fn(s))
 
+                edit_btn = Gtk.Button()
+                edit_btn.set_valign(Gtk.Align.CENTER)
+                edit_btn.set_tooltip_text("Edit startup entry")
+                edit_btn.get_style_context().add_class("pill-button")
+                edit_btn.add(Gtk.Image.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.MENU))
+                edit_btn.connect("clicked", lambda _b, path=dfile: _open_startup_dialog(path))
+
                 rm_btn = Gtk.Button(label="×")
                 rm_btn.set_valign(Gtk.Align.CENTER)
                 rm_btn.set_tooltip_text("Remove startup entry")
@@ -4988,6 +5086,7 @@ def build_preferences_page() -> Gtk.Stack:
 
                 rm_btn.connect("clicked", _on_remove)
                 hbox.pack_end(rm_btn, False, False, 0)
+                hbox.pack_end(edit_btn, False, False, 0)
                 hbox.pack_end(sw, False, False, 0)
                 row.add(hbox)
                 grp.add_row(row)
@@ -4995,17 +5094,29 @@ def build_preferences_page() -> Gtk.Stack:
         startup_list_container.pack_start(grp, False, False, 0)
         startup_list_container.show_all()
 
-    def _open_add_startup_dialog() -> None:
+    def _open_startup_dialog(edit_path: Path | None = None) -> None:
+        is_edit = edit_path is not None
+        kf = GLib.KeyFile()
+        if edit_path is not None:
+            try:
+                kf.load_from_file(
+                    str(edit_path),
+                    GLib.KeyFileFlags.KEEP_COMMENTS | GLib.KeyFileFlags.KEEP_TRANSLATIONS,
+                )
+            except GLib.Error:
+                return
+
         parent = page.get_toplevel()
         dlg = Gtk.Dialog(
-            title="Add Startup Application",
+            title="Edit Startup Application" if is_edit else "Add Startup Application",
             transient_for=parent if isinstance(parent, Gtk.Window) else None,
             modal=True,
         )
         dlg.add_buttons(
             Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-            Gtk.STOCK_ADD, Gtk.ResponseType.OK,
+            "Save" if is_edit else Gtk.STOCK_ADD, Gtk.ResponseType.OK,
         )
+        dlg.set_default_response(Gtk.ResponseType.OK)
         dlg.set_default_size(400, -1)
         area = dlg.get_content_area()
         area.set_spacing(10)
@@ -5016,14 +5127,35 @@ def build_preferences_page() -> Gtk.Stack:
 
         name_entry = Gtk.Entry()
         name_entry.set_placeholder_text("Application name")
+        name_entry.set_activates_default(True)
         cmd_entry = Gtk.Entry()
         cmd_entry.set_placeholder_text("Command to run (e.g. /usr/bin/my-app)")
+        cmd_entry.set_activates_default(True)
         comment_entry = Gtk.Entry()
         comment_entry.set_placeholder_text("Optional description")
+        comment_entry.set_activates_default(True)
         delay_spin = Gtk.SpinButton(
             adjustment=Gtk.Adjustment(value=0, lower=0, upper=300, step_increment=1),
             digits=0,
         )
+
+        if is_edit:
+            try:
+                name_entry.set_text(kf.get_string("Desktop Entry", "Name"))
+            except GLib.Error:
+                pass
+            try:
+                cmd_entry.set_text(kf.get_string("Desktop Entry", "Exec"))
+            except GLib.Error:
+                pass
+            try:
+                comment_entry.set_text(kf.get_string("Desktop Entry", "Comment"))
+            except GLib.Error:
+                pass
+            try:
+                delay_spin.set_value(kf.get_integer("Desktop Entry", "X-GNOME-Autostart-Delay"))
+            except GLib.Error:
+                pass
 
         for lbl_txt, w in [
             ("Name", name_entry),
@@ -5036,23 +5168,50 @@ def build_preferences_page() -> Gtk.Stack:
             area.pack_start(lbl, False, False, 0)
             area.pack_start(w, False, False, 0)
 
+        def _update_ok_sensitive(*_args) -> None:
+            can_save = bool(name_entry.get_text().strip() and cmd_entry.get_text().strip())
+            dlg.set_response_sensitive(Gtk.ResponseType.OK, can_save)
+
+        name_entry.connect("changed", _update_ok_sensitive)
+        cmd_entry.connect("changed", _update_ok_sensitive)
+        _update_ok_sensitive()
+
         dlg.show_all()
         if dlg.run() == Gtk.ResponseType.OK:
             name_val = name_entry.get_text().strip()
             cmd_val = cmd_entry.get_text().strip()
+            comment_val = comment_entry.get_text().strip()
+            delay_val = int(delay_spin.get_value())
             if name_val and cmd_val:
-                autostart_dir.mkdir(parents=True, exist_ok=True)
-                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name_val).strip("-").lower() or "custom-app"
-                target = autostart_dir / f"{slug}.desktop"
-                kf = GLib.KeyFile()
-                kf.set_string("Desktop Entry", "Type", "Application")
+                if edit_path is None:
+                    autostart_dir.mkdir(parents=True, exist_ok=True)
+                    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name_val).strip("-").lower() or "custom-app"
+                    target = autostart_dir / f"{slug}.desktop"
+                    kf.set_string("Desktop Entry", "Type", "Application")
+                    kf.set_boolean("Desktop Entry", "X-GNOME-Autostart-enabled", True)
+                else:
+                    target = edit_path
+                    try:
+                        kf.get_string("Desktop Entry", "Type")
+                    except GLib.Error:
+                        kf.set_string("Desktop Entry", "Type", "Application")
+
                 kf.set_string("Desktop Entry", "Name", name_val)
                 kf.set_string("Desktop Entry", "Exec", cmd_val)
-                if comment_entry.get_text().strip():
-                    kf.set_string("Desktop Entry", "Comment", comment_entry.get_text().strip())
-                kf.set_boolean("Desktop Entry", "X-GNOME-Autostart-enabled", True)
-                if int(delay_spin.get_value()) > 0:
-                    kf.set_integer("Desktop Entry", "X-GNOME-Autostart-Delay", int(delay_spin.get_value()))
+                if comment_val:
+                    kf.set_string("Desktop Entry", "Comment", comment_val)
+                else:
+                    try:
+                        kf.remove_key("Desktop Entry", "Comment")
+                    except GLib.Error:
+                        pass
+                if delay_val > 0:
+                    kf.set_integer("Desktop Entry", "X-GNOME-Autostart-Delay", delay_val)
+                else:
+                    try:
+                        kf.remove_key("Desktop Entry", "X-GNOME-Autostart-Delay")
+                    except GLib.Error:
+                        pass
                 try:
                     kf.save_to_file(str(target))
                 except GLib.Error:

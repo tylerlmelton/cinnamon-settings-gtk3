@@ -1,5 +1,5 @@
 Name:           cinnamon-settings-modern
-Version:        1.3.1
+Version:        1.4.0
 Release:        1%{?dist}
 Summary:        Modern GTK3 System Settings for Cinnamon
 
@@ -148,6 +148,10 @@ fi
 %{_datadir}/applications/cinnamon-settings-flatpak.desktop
 
 %changelog
+* Fri Jan 01 2027 Tyler Melton <tylerlmelton@users.noreply.github.com> - 1.4.0-1
+- Add Frosted Glass (CinnaFrost) toggle and settings launcher to Appearance page
+- Add Edit button and dialog for existing autostart entries in Startup Apps
+
 * Fri Jan 01 2027 Tyler Melton <tylerlmelton@users.noreply.github.com> - 1.3.1-1
 - Fix multi-versioned Spices (e.g. RoundedCorners@klangman) missing Configure button
 

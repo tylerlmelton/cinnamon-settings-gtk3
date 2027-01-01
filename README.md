@@ -53,10 +53,10 @@ sudo apt install cinnamon-settings-modern
   ```
 
 ### Option 2: Debian Package (`.deb`) — Drop-in Replacement
-Download `cinnamon-settings-modern_1.3.1_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
+Download `cinnamon-settings-modern_1.4.0_all.deb` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases) and install:
 
 ```bash
-sudo apt install ./cinnamon-settings-modern_1.3.1_all.deb
+sudo apt install ./cinnamon-settings-modern_1.4.0_all.deb
 ```
 
 - Uses `dpkg-divert` to cleanly replace `/usr/bin/cinnamon-settings` without breaking Cinnamon upgrades (no `--classic` fallback).
@@ -67,11 +67,11 @@ sudo apt install ./cinnamon-settings-modern_1.3.1_all.deb
   ```
 
 ### Option 3: AppImage (Portable)
-Download `CinnamonSettings-GTK3-1.3.1-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
+Download `CinnamonSettings-GTK3-1.4.0-x86_64.AppImage` from [Releases](https://github.com/tylerlmelton/cinnamon-settings-gtk3/releases):
 
 ```bash
-chmod +x CinnamonSettings-GTK3-1.3.1-x86_64.AppImage
-./CinnamonSettings-GTK3-1.3.1-x86_64.AppImage
+chmod +x CinnamonSettings-GTK3-1.4.0-x86_64.AppImage
+./CinnamonSettings-GTK3-1.4.0-x86_64.AppImage
 ```
 
 ### Option 4: Run from Source
@@ -106,6 +106,6 @@ cinnamon-settings flatpak
 ## Building Packages
 
 ```bash
-./build_deb.sh       # Outputs dist/cinnamon-settings-modern_1.3.1_all.deb
-./build_appimage.sh  # Outputs dist/CinnamonSettings-GTK3-1.3.1-x86_64.AppImage
+./build_deb.sh       # Outputs dist/cinnamon-settings-modern_1.4.0_all.deb
+./build_appimage.sh  # Outputs dist/CinnamonSettings-GTK3-1.4.0-x86_64.AppImage
 ```

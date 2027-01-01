@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.4.0 (2027-01-01)
+- **Appearance**: Added a **Frosted Glass** toggle row to enable/disable the **CinnaFrost** (`CinnaFrost@tylerlmelton`) extension directly from Appearance, along with a **Settings** button to launch its configuration dialog.
+- **Preferences → Startup Apps**: Added an **Edit** button on existing `~/.config/autostart/*.desktop` entries to modify their Name, Command, Comment, and Startup Delay while preserving existing keys and comments.
+
 ## v1.3.1 (2027-01-01)
 - **Spices**: Fixed multi-versioned Applets, Desklets, and Extensions (such as `RoundedCorners@klangman` storing `settings-schema.json` inside a `6.0/` version subdirectory) not showing the **Configure** button or resolving `external-configuration-app` inside the active version subdirectory.
 
