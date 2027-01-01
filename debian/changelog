@@ -1,3 +1,13 @@
+cinnamon-settings-modern (1.4.0-1) noble; urgency=medium
+
+  * Release v1.4.0:
+    - Add Frosted Glass (CinnaFrost) toggle and Settings launcher on Appearance.
+    - Add Edit button and dialog for existing Startup Apps autostart entries.
+  * Includes v1.3.0 (Taskbar Alignment in Panel settings) and v1.3.1
+    (multi-versioned Spices Configure button detection).
+
+ -- Tyler Melton <tylerlmelton@gmail.com>  Fri, 01 Jan 2027 15:44:00 -0600
+
 cinnamon-settings-modern (1.2.0-1) noble; urgency=medium
 
   * Release v1.2.0: Global Themes (save, edit, and apply full desktop look).
