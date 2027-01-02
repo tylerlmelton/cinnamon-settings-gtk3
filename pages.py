@@ -9109,6 +9109,218 @@ def build_hardware_page() -> Gtk.Stack:
 
     monitors_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
 
+    muffin_proxy_box: dict[str, Gio.DBusProxy | None] = {"proxy": None, "tried": False}
+
+    def _get_muffin_display_proxy() -> Gio.DBusProxy | None:
+        if muffin_proxy_box["tried"]:
+            return muffin_proxy_box["proxy"]
+        muffin_proxy_box["tried"] = True
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            muffin_proxy_box["proxy"] = Gio.DBusProxy.new_sync(
+                bus,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                "org.cinnamon.Muffin.DisplayConfig",
+                "/org/cinnamon/Muffin/DisplayConfig",
+                "org.cinnamon.Muffin.DisplayConfig",
+                None,
+            )
+        except Exception:
+            muffin_proxy_box["proxy"] = None
+        return muffin_proxy_box["proxy"]
+
+    def _muffin_get_state():
+        proxy = _get_muffin_display_proxy()
+        if proxy is None:
+            return None
+        try:
+            res = proxy.call_sync("GetCurrentState", None, Gio.DBusCallFlags.NONE, 3000, None)
+            return res.unpack()
+        except Exception:
+            return None
+
+    def _muffin_scale_info(state) -> tuple[dict[str, dict], bool]:
+        """Return ({connector: {scale, supported_scales, primary, display_name}}, global_required)."""
+        if state is None:
+            return {}, False
+        _serial, monitors, logical_monitors, props = state
+        global_req = bool(props.get("global-scale-required", False))
+        info: dict[str, dict] = {}
+        for spec, modes, mprops in monitors:
+            conn = spec[0]
+            sup_scales: list[float] = []
+            for md in modes:
+                if md[6].get("is-current"):
+                    sup_scales = sorted({round(float(s), 4) for s in md[5]})
+                    break
+            if not sup_scales:
+                sup_scales = [1.0, 2.0]
+            info[conn] = {
+                "scale": 1.0,
+                "supported_scales": sup_scales,
+                "primary": False,
+                "display_name": str(mprops.get("display-name") or ""),
+            }
+        for _x, _y, sc, _tr, prim, mlist, _lprops in logical_monitors:
+            for m in mlist:
+                conn = m[0]
+                if conn in info:
+                    info[conn]["scale"] = round(float(sc), 4)
+                    info[conn]["primary"] = bool(prim)
+        return info, global_req
+
+    _TRANSFORM_TO_ROT = {0: "normal", 1: "left", 2: "inverted", 3: "right"}
+    _ROT_TO_TRANSFORM = {"normal": 0, "left": 1, "inverted": 2, "right": 3}
+
+    def _muffin_parse_outputs(state) -> list[dict]:
+        """Build monitor list from Muffin DisplayConfig GetCurrentState (consistent modes & refresh rates)."""
+        if state is None:
+            return []
+        _serial, monitors, logical_monitors, _props = state
+        lm_by_conn: dict[str, tuple[int, int, float, int, bool]] = {}
+        for x, y, sc, tr, prim, mlist, _lprops in logical_monitors:
+            for m in mlist:
+                lm_by_conn[m[0]] = (int(x), int(y), round(float(sc), 4), int(tr), bool(prim))
+
+        outputs: list[dict] = []
+        for spec, modes, mprops in monitors:
+            conn = spec[0]
+            if conn not in lm_by_conn:
+                continue
+            lx, ly, lsc, ltr, lprim = lm_by_conn[conn]
+            rot = _TRANSFORM_TO_ROT.get(ltr, "normal")
+
+            modes_by_res: dict[str, list[tuple[str, float, bool]]] = {}
+            res_dims: dict[str, tuple[int, int]] = {}
+            active_res = ""
+            active_mode_id = ""
+            active_w, active_h = 1920, 1080
+
+            for md in modes:
+                mid, mw, mh, mrate = str(md[0]), int(md[1]), int(md[2]), float(md[3])
+                is_cur = bool(md[6].get("is-current"))
+                res_key = f"{mw}x{mh}"
+                res_dims[res_key] = (mw, mh)
+                modes_by_res.setdefault(res_key, []).append((mid, mrate, is_cur))
+                if is_cur:
+                    active_res = res_key
+                    active_mode_id = mid
+                    active_w, active_h = (mh, mw) if ltr in (1, 3, 5, 7) else (mw, mh)
+
+            sorted_res = sorted(res_dims.keys(), key=lambda r: (res_dims[r][0] * res_dims[r][1], res_dims[r][0]), reverse=True)
+            rates_by_mode: dict[str, list[tuple[str, str]]] = {}
+            for res_key in sorted_res:
+                entries = sorted(modes_by_res[res_key], key=lambda it: it[1], reverse=True)
+                rates_by_mode[res_key] = [(mid, f"{mrate:.2f} Hz") for mid, mrate, _cur in entries]
+
+            outputs.append(
+                {
+                    "name": conn,
+                    "display_name": str(mprops.get("display-name") or ""),
+                    "primary": lprim,
+                    "rotation": rot,
+                    "x": lx,
+                    "y": ly,
+                    "w": active_w,
+                    "h": active_h,
+                    "active_mode": active_res,
+                    "active_rate": active_mode_id,
+                    "modes": sorted_res,
+                    "rates_by_mode": rates_by_mode,
+                    "is_muffin": True,
+                }
+            )
+        return outputs
+
+    def _muffin_apply_monitor_change(
+        target_connector: str | None,
+        *,
+        mode_id: str | None = None,
+        transform: int | None = None,
+        scale: float | None = None,
+        primary: bool = False,
+    ) -> bool:
+        proxy = _get_muffin_display_proxy()
+        state = _muffin_get_state()
+        if proxy is None or state is None:
+            return False
+        serial, monitors, logical_monitors, props = state
+        global_req = bool(props.get("global-scale-required", False))
+
+        cur_mode_by_conn: dict[str, tuple[str, int, int, list[float]]] = {}
+        all_modes_by_conn: dict[str, dict[str, tuple[int, int, list[float]]]] = {}
+        for spec, modes, _mprops in monitors:
+            conn = spec[0]
+            cmap: dict[str, tuple[int, int, list[float]]] = {}
+            for md in modes:
+                mid = str(md[0])
+                sup = [round(float(s), 4) for s in md[5]] or [1.0, 2.0]
+                cmap[mid] = (int(md[1]), int(md[2]), sup)
+                if md[6].get("is-current"):
+                    cur_mode_by_conn[conn] = (mid, int(md[1]), int(md[2]), sup)
+            all_modes_by_conn[conn] = cmap
+
+        lm_arg = []
+        for x, y, sc, tr, prim, mlist, _lprops in logical_monitors:
+            conns = [m[0] for m in mlist if m[0] in cur_mode_by_conn]
+            if not conns:
+                continue
+            is_target = target_connector is not None and target_connector in conns
+            use_tr = int(transform) if (transform is not None and is_target) else int(tr)
+            if primary and target_connector is not None:
+                use_prim = is_target
+            else:
+                use_prim = bool(prim)
+
+            m_entries = []
+            target_sup_scales: list[float] | None = None
+            for c in conns:
+                if mode_id is not None and c == target_connector and mode_id in all_modes_by_conn.get(c, {}):
+                    use_mid = mode_id
+                    target_sup_scales = all_modes_by_conn[c][mode_id][2]
+                else:
+                    use_mid = cur_mode_by_conn[c][0]
+                m_entries.append((c, use_mid, {}))
+
+            if scale is not None and (target_connector is None or global_req or is_target):
+                use_scale = float(scale)
+            else:
+                use_scale = float(sc)
+
+            if target_sup_scales and not any(abs(use_scale - s) < 0.01 for s in target_sup_scales):
+                use_scale = min(target_sup_scales, key=lambda s: abs(s - use_scale))
+
+            lm_arg.append((int(x), int(y), use_scale, use_tr, use_prim, m_entries))
+
+        if not lm_arg:
+            return False
+
+        try:
+            params = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 2, lm_arg, {}))
+            proxy.call_sync("ApplyMonitorsConfig", params, Gio.DBusCallFlags.NONE, 3000, None)
+            return True
+        except Exception:
+            # If multi-monitor logical coordinates no longer touch after scaling/resizing, repack left-to-right
+            repacked = []
+            x_cur = 0
+            for _x, _y, sc, tr, prim, m_entries in sorted(lm_arg, key=lambda it: (it[0], it[1])):
+                first_conn, first_mid, _ = m_entries[0]
+                mw, mh, _sup = all_modes_by_conn[first_conn][first_mid]
+                if tr in (1, 3, 5, 7):
+                    mw, mh = mh, mw
+                repacked.append((x_cur, 0, sc, tr, prim, m_entries))
+                x_cur += max(1, int(round(mw / sc)))
+            try:
+                params = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 2, repacked, {}))
+                proxy.call_sync("ApplyMonitorsConfig", params, Gio.DBusCallFlags.NONE, 3000, None)
+                return True
+            except Exception:
+                return False
+
+    def _muffin_apply_scale(target_connector: str | None, new_scale: float) -> bool:
+        return _muffin_apply_monitor_change(target_connector, scale=new_scale)
+
     def _run_xrandr(args: list[str]) -> None:
         try:
             subprocess.Popen(
@@ -9128,7 +9340,18 @@ def build_hardware_page() -> Gtk.Stack:
         refresh_btn.get_style_context().add_class("pill-button")
         refresh_btn.connect("clicked", lambda _b: _rebuild_monitors())
 
-        outputs = _parse_xrandr_outputs()
+        muffin_state = _muffin_get_state()
+        muffin_info, muffin_global_scale = _muffin_scale_info(muffin_state)
+        outputs = _muffin_parse_outputs(muffin_state) if muffin_state is not None else []
+        if not outputs:
+            xrandr_outputs = _parse_xrandr_outputs()
+            for xo in xrandr_outputs:
+                xo["rates_by_mode"] = {
+                    m: [(r, f"{r} Hz") for r in sorted(rs, key=lambda v: float(v), reverse=True)]
+                    for m, rs in xo["rates_by_mode"].items()
+                }
+                xo["is_muffin"] = False
+            outputs = xrandr_outputs
         if not outputs:
             grp = SettingsGroup("Displays", header_suffix=refresh_btn)
             grp.add_row(
@@ -9152,7 +9375,8 @@ def build_hardware_page() -> Gtk.Stack:
                 # Resolution + Refresh Rate rows
                 res_combo = Gtk.ComboBoxText()
                 rate_combo = Gtk.ComboBoxText()
-                rates_by_mode: dict[str, list[str]] = mon["rates_by_mode"]
+                rates_by_mode: dict[str, list[tuple[str, str]]] = mon["rates_by_mode"]
+                use_muffin = bool(mon.get("is_muffin"))
                 updating_mode = {"flag": False}
 
                 for m in mon["modes"]:
@@ -9161,19 +9385,19 @@ def build_hardware_page() -> Gtk.Stack:
                     res_combo.set_active_id(mon["active_mode"])
 
                 def _populate_rates(
-                    mode_id: str,
+                    mode_key: str,
                     select_rate: str = "",
                     rc: Gtk.ComboBoxText = rate_combo,
-                    rbm: dict[str, list[str]] = rates_by_mode,
+                    rbm: dict[str, list[tuple[str, str]]] = rates_by_mode,
                     upd: dict[str, bool] = updating_mode,
                 ) -> None:
                     upd["flag"] = True
                     try:
                         rc.remove_all()
-                        mode_rates = rbm.get(mode_id, [])
-                        for r in mode_rates:
-                            rc.append(r, f"{r} Hz")
-                        if select_rate and select_rate in mode_rates:
+                        mode_rates = rbm.get(mode_key, [])
+                        for rid, rlbl in mode_rates:
+                            rc.append(rid, rlbl)
+                        if select_rate and any(rid == select_rate for rid, _ in mode_rates):
                             rc.set_active_id(select_rate)
                         elif mode_rates:
                             rc.set_active(0)
@@ -9186,15 +9410,20 @@ def build_hardware_page() -> Gtk.Stack:
                     cb: Gtk.ComboBoxText,
                     out_name: str = name,
                     rc: Gtk.ComboBoxText = rate_combo,
-                    rbm: dict[str, list[str]] = rates_by_mode,
+                    rbm: dict[str, list[tuple[str, str]]] = rates_by_mode,
                     upd: dict[str, bool] = updating_mode,
+                    is_muf: bool = use_muffin,
                 ) -> None:
+                    if upd["flag"]:
+                        return
                     mode = cb.get_active_id()
                     if not mode:
                         return
                     _populate_rates(mode, "", rc=rc, rbm=rbm, upd=upd)
                     rate = rc.get_active_id()
-                    if rate:
+                    if is_muf and rate:
+                        _muffin_apply_monitor_change(out_name, mode_id=rate)
+                    elif rate:
                         _run_xrandr(["--output", out_name, "--mode", mode, "--rate", rate])
                     else:
                         _run_xrandr(["--output", out_name, "--mode", mode])
@@ -9204,12 +9433,17 @@ def build_hardware_page() -> Gtk.Stack:
                     out_name: str = name,
                     resc: Gtk.ComboBoxText = res_combo,
                     upd: dict[str, bool] = updating_mode,
+                    is_muf: bool = use_muffin,
                 ) -> None:
                     if upd["flag"]:
                         return
                     mode = resc.get_active_id()
                     rate = cb.get_active_id()
-                    if mode and rate:
+                    if not (mode and rate):
+                        return
+                    if is_muf:
+                        _muffin_apply_monitor_change(out_name, mode_id=rate)
+                    else:
                         _run_xrandr(["--output", out_name, "--mode", mode, "--rate", rate])
 
                 res_combo.connect("changed", _on_res_changed)
@@ -9250,9 +9484,17 @@ def build_hardware_page() -> Gtk.Stack:
                     rot_combo.append(rval, rlbl)
                 rot_combo.set_active_id(mon["rotation"])
 
-                def _on_rot_changed(cb: Gtk.ComboBoxText, out_name: str = name) -> None:
+                def _on_rot_changed(
+                    cb: Gtk.ComboBoxText,
+                    out_name: str = name,
+                    is_muf: bool = use_muffin,
+                ) -> None:
                     rot = cb.get_active_id()
-                    if rot:
+                    if not rot:
+                        return
+                    if is_muf:
+                        _muffin_apply_monitor_change(out_name, transform=_ROT_TO_TRANSFORM.get(rot, 0))
+                    else:
                         _run_xrandr(["--output", out_name, "--rotate", rot])
 
                 rot_combo.connect("changed", _on_rot_changed)
@@ -9269,12 +9511,52 @@ def build_hardware_page() -> Gtk.Stack:
                 rot_row.add(roth)
                 grp.add_row(rot_row)
 
+                # Per-monitor Scale row (backed by Muffin DisplayConfig)
+                mon_scale_info = muffin_info.get(name)
+                if mon_scale_info is not None:
+                    mon_scale_combo = Gtk.ComboBoxText()
+                    sup_scales = mon_scale_info["supported_scales"]
+                    cur_sc = mon_scale_info["scale"]
+                    for sc in sup_scales:
+                        mon_scale_combo.append(f"{sc:.4f}", f"{int(round(sc * 100))}%")
+                    best_sc = min(sup_scales, key=lambda s: abs(s - cur_sc))
+                    mon_scale_combo.set_active_id(f"{best_sc:.4f}")
+
+                    def _on_mon_scale_changed(
+                        cb: Gtk.ComboBoxText,
+                        out_name: str = name,
+                    ) -> None:
+                        val = cb.get_active_id()
+                        if val:
+                            _muffin_apply_scale(out_name, float(val))
+
+                    mon_scale_combo.connect("changed", _on_mon_scale_changed)
+
+                    ms_row = Gtk.ListBoxRow()
+                    ms_row.set_activatable(False)
+                    msh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+                    mst = Gtk.Label(label="Scale")
+                    mst.set_xalign(0)
+                    mst.get_style_context().add_class("row-title")
+                    msh.pack_start(mst, True, True, 0)
+                    mon_scale_combo.set_valign(Gtk.Align.CENTER)
+                    msh.pack_end(mon_scale_combo, False, False, 0)
+                    ms_row.add(msh)
+                    grp.add_row(ms_row)
+
                 if not mon["primary"] and len(outputs) > 1:
+                    def _on_set_primary(out_name: str = name, is_muf: bool = use_muffin) -> None:
+                        if is_muf:
+                            _muffin_apply_monitor_change(out_name, primary=True)
+                        else:
+                            _run_xrandr(["--output", out_name, "--primary"])
+                            GLib.timeout_add(300, lambda: (_rebuild_monitors(), False)[1])
+
                     grp.add_row(
                         ActionRow(
                             "Primary Display",
                             "Set as Primary",
-                            lambda out_name=name: (_run_xrandr(["--output", out_name, "--primary"]), GLib.timeout_add(300, lambda: (_rebuild_monitors(), False)[1])),
+                            _on_set_primary,
                             subtitle="Make this monitor the primary screen for panels and notifications",
                         )
                     )
@@ -9494,30 +9776,60 @@ def build_hardware_page() -> Gtk.Stack:
     display_box.pack_start(monitors_container, False, False, 0)
 
     # Scaling group
+    muffin_settings = safe_settings("org.cinnamon.muffin")
+    muffin_x11_settings = safe_settings("org.cinnamon.muffin.x11")
+    X11_FRACTIONAL_FEATURE = "x11-randr-fractional-scaling"
+
     scale_group = SettingsGroup("Scaling")
     scale_combo = Gtk.ComboBoxText()
-    for sval, slbl in [("0", "Auto"), ("1", "100% (Normal)"), ("2", "200% (HiDPI)")]:
-        scale_combo.append(sval, slbl)
-    if iface is not None:
-        scale_combo.set_active_id(str(iface.get_uint("scaling-factor")))
-        updating_scale = {"flag": False}
+    updating_scale = {"flag": False, "use_muffin": False}
 
-        def _on_scale_changed(cb: Gtk.ComboBoxText) -> None:
-            if updating_scale["flag"]:
-                return
-            v = cb.get_active_id()
-            if v is not None:
-                iface.set_uint("scaling-factor", int(v))
-
-        def _on_scale_ext(s, k) -> None:
-            updating_scale["flag"] = True
-            scale_combo.set_active_id(str(s.get_uint(k)))
+    def _refresh_ui_scale_combo() -> None:
+        updating_scale["flag"] = True
+        try:
+            scale_combo.remove_all()
+            st = _muffin_get_state()
+            minfo, _greq = _muffin_scale_info(st)
+            if minfo:
+                updating_scale["use_muffin"] = True
+                primary_info = next((v for v in minfo.values() if v["primary"]), next(iter(minfo.values())))
+                sup = primary_info["supported_scales"]
+                cur = primary_info["scale"]
+                for sc in sup:
+                    scale_combo.append(f"{sc:.4f}", f"{int(round(sc * 100))}%")
+                best = min(sup, key=lambda s: abs(s - cur))
+                scale_combo.set_active_id(f"{best:.4f}")
+                scale_combo.set_sensitive(True)
+            elif iface is not None:
+                updating_scale["use_muffin"] = False
+                for sval, slbl in [("0", "Auto"), ("1", "100% (Normal)"), ("2", "200% (HiDPI)")]:
+                    scale_combo.append(sval, slbl)
+                scale_combo.set_active_id(str(iface.get_uint("scaling-factor")))
+                scale_combo.set_sensitive(True)
+            else:
+                updating_scale["use_muffin"] = False
+                scale_combo.set_sensitive(False)
+        finally:
             updating_scale["flag"] = False
 
-        scale_combo.connect("changed", _on_scale_changed)
-        iface.connect("changed::scaling-factor", _on_scale_ext)
-    else:
-        scale_combo.set_sensitive(False)
+    def _on_scale_changed(cb: Gtk.ComboBoxText) -> None:
+        if updating_scale["flag"]:
+            return
+        v = cb.get_active_id()
+        if v is None:
+            return
+        if updating_scale["use_muffin"]:
+            _muffin_apply_scale(None, float(v))
+        elif iface is not None:
+            iface.set_uint("scaling-factor", int(v))
+
+    _refresh_ui_scale_combo()
+    scale_combo.connect("changed", _on_scale_changed)
+    if iface is not None:
+        iface.connect(
+            "changed::scaling-factor",
+            lambda _s, _k: None if updating_scale["use_muffin"] else _refresh_ui_scale_combo(),
+        )
 
     scale_row = Gtk.ListBoxRow()
     scale_row.set_activatable(False)
@@ -9537,22 +9849,90 @@ def build_hardware_page() -> Gtk.Stack:
     scale_row.add(sh)
     scale_group.add_row(scale_row)
 
-    scale_group.add_row(
-        SwitchRow(
-            "Enable Fractional Scaling Controls",
-            subtitle="Expose experimental fractional scale steps (125%, 150%, 175%)",
-            settings=disp_cc,
-            key="show-fractional-scaling-controls",
+    is_wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    if not is_wayland:
+        frac_row = SwitchRow(
+            "Enable Fractional Scaling Controls (Experimental)",
+            subtitle="Unlock fractional scale steps (125%, 150%, 175%) and per-monitor scaling",
         )
-    )
-    scale_group.add_row(
-        SwitchRow(
-            "Upscale Fractional Scaling",
-            subtitle="Render at higher resolution and downscale for sharper fractional scaling",
-            settings=iface,
-            key="upscale-fractional-scaling",
+        frac_mode_row = ComboRow(
+            "Fractional Scaling Mode",
+            [
+                ("scale-up", "Scale content up"),
+                ("scale-ui-down", "Scale content down"),
+            ],
+            subtitle="Choose whether fractional scaling renders higher and scales down or scales content up",
+            settings=muffin_x11_settings,
+            key="fractional-scale-mode",
         )
-    )
+        scale_group.add_row(frac_row)
+        scale_group.add_row(frac_mode_row)
+        frac_mode_row.show_all()
+        frac_mode_row.set_no_show_all(True)
+
+        frac_sync = {"busy": False}
+
+        def _sync_frac_from_muffin(*_a) -> None:
+            if frac_sync["busy"] or not muffin_settings or not has_key(muffin_settings, "experimental-features"):
+                return
+            frac_sync["busy"] = True
+            try:
+                feats = muffin_settings.get_strv("experimental-features")
+                active = X11_FRACTIONAL_FEATURE in feats
+                frac_row.switch.set_active(active)
+                frac_mode_row.set_visible(active)
+            finally:
+                frac_sync["busy"] = False
+
+        def _on_frac_toggled(sw: Gtk.Switch, _pspec) -> None:
+            if frac_sync["busy"] or not muffin_settings or not has_key(muffin_settings, "experimental-features"):
+                return
+            frac_sync["busy"] = True
+            try:
+                feats = [f for f in muffin_settings.get_strv("experimental-features") if f != X11_FRACTIONAL_FEATURE]
+                active = sw.get_active()
+                if active:
+                    feats.append(X11_FRACTIONAL_FEATURE)
+                muffin_settings.set_strv("experimental-features", feats)
+                frac_mode_row.set_visible(active)
+            finally:
+                frac_sync["busy"] = False
+            # Muffin updates supported_scales asynchronously after experimental-features changes
+            GLib.timeout_add(300, lambda: (_rebuild_monitors(), _refresh_ui_scale_combo(), False)[2])
+
+        if muffin_settings and has_key(muffin_settings, "experimental-features"):
+            _sync_frac_from_muffin()
+            frac_row.switch.connect("notify::active", _on_frac_toggled)
+            muffin_settings.connect(
+                "changed::experimental-features",
+                lambda *_a: (_sync_frac_from_muffin(), GLib.timeout_add(300, lambda: (_rebuild_monitors(), _refresh_ui_scale_combo(), False)[2])),
+            )
+        else:
+            frac_row.switch.set_sensitive(False)
+            frac_mode_row.set_visible(False)
+
+    # Keep Display page in sync when Muffin reports monitor/scale changes
+    _muffin_reload_timer: dict[str, int] = {"id": 0}
+
+    def _schedule_display_refresh() -> None:
+        if _muffin_reload_timer["id"]:
+            GLib.source_remove(_muffin_reload_timer["id"])
+
+        def _do_refresh() -> bool:
+            _muffin_reload_timer["id"] = 0
+            _rebuild_monitors()
+            _refresh_ui_scale_combo()
+            return False
+
+        _muffin_reload_timer["id"] = GLib.timeout_add(150, _do_refresh)
+
+    _mp = _get_muffin_display_proxy()
+    if _mp is not None:
+        _mp.connect(
+            "g-signal",
+            lambda _p, _sender, sig, _params: _schedule_display_refresh() if sig == "MonitorsChanged" else None,
+        )
+
     display_box.pack_start(scale_group, False, False, 0)
 
     # Night Light group
@@ -9563,15 +9943,21 @@ def build_hardware_page() -> Gtk.Stack:
         settings=color_settings,
         key="night-light-enabled",
     )
-    nl_temp = SpinRow(
-        "Color Temperature (K)",
+    nl_always = SwitchRow(
+        "Always On",
+        subtitle="Keep Night Light active all the time instead of using a schedule",
+    )
+    nl_temp = ScaleRow(
+        "Color Temperature",
         subtitle="Lower values are warmer (1700K–6500K)",
         min_val=1700,
         max_val=6500,
         step=100,
+        digits=0,
         settings=color_settings,
         key="night-light-temperature",
     )
+    nl_temp.scale.connect("format-value", lambda _s, v: f"{int(round(v))} K")
     nl_mode = ComboRow(
         "Schedule",
         [
@@ -9579,8 +9965,6 @@ def build_hardware_page() -> Gtk.Stack:
             ("manual", "Manual Schedule"),
         ],
         subtitle="Choose when Night Light turns on automatically",
-        settings=color_settings,
-        key="night-light-schedule-mode",
     )
     nl_from = ScaleRow(
         "Start Time (24h)",
@@ -9601,21 +9985,78 @@ def build_hardware_page() -> Gtk.Stack:
         key="night-light-schedule-to",
     )
     nl_group.add_row(nl_master)
+    nl_group.add_row(nl_always)
     nl_group.add_row(nl_temp)
     nl_group.add_row(nl_mode)
     nl_group.add_row(nl_from)
     nl_group.add_row(nl_to)
 
+    nl_sync = {"busy": False}
+
     def _sync_nl_sensitivity(*_a) -> None:
         on = nl_master.switch.get_active()
-        manual = on and (nl_mode.combo.get_active_id() == "manual")
+        always = on and nl_always.switch.get_active()
+        sched_on = on and not always
+        manual = sched_on and (nl_mode.combo.get_active_id() == "manual")
+        nl_always.set_sensitive(on)
         nl_temp.set_sensitive(on)
-        nl_mode.set_sensitive(on)
+        nl_mode.set_sensitive(sched_on)
         nl_from.set_sensitive(manual)
         nl_to.set_sensitive(manual)
 
+    def _sync_nl_mode_from_settings(*_a) -> None:
+        if nl_sync["busy"] or not color_settings or not has_key(color_settings, "night-light-schedule-mode"):
+            return
+        nl_sync["busy"] = True
+        try:
+            mode = color_settings.get_string("night-light-schedule-mode")
+            if mode == "always":
+                nl_always.switch.set_active(True)
+                if not nl_mode.combo.get_active_id():
+                    nl_mode.combo.set_active_id("auto")
+            else:
+                nl_always.switch.set_active(False)
+                nl_mode.combo.set_active_id(mode if mode in ("auto", "manual") else "auto")
+        finally:
+            nl_sync["busy"] = False
+        _sync_nl_sensitivity()
+
+    def _on_nl_always_toggled(sw: Gtk.Switch, _pspec) -> None:
+        if nl_sync["busy"] or not color_settings or not has_key(color_settings, "night-light-schedule-mode"):
+            return
+        nl_sync["busy"] = True
+        try:
+            if sw.get_active():
+                color_settings.set_string("night-light-schedule-mode", "always")
+            else:
+                sched = nl_mode.combo.get_active_id() or "auto"
+                color_settings.set_string("night-light-schedule-mode", sched)
+        finally:
+            nl_sync["busy"] = False
+        _sync_nl_sensitivity()
+
+    def _on_nl_mode_changed(cb: Gtk.ComboBoxText) -> None:
+        if nl_sync["busy"] or not color_settings or not has_key(color_settings, "night-light-schedule-mode"):
+            return
+        sched = cb.get_active_id()
+        if sched and not nl_always.switch.get_active():
+            nl_sync["busy"] = True
+            try:
+                color_settings.set_string("night-light-schedule-mode", sched)
+            finally:
+                nl_sync["busy"] = False
+        _sync_nl_sensitivity()
+
+    if color_settings and has_key(color_settings, "night-light-schedule-mode"):
+        _sync_nl_mode_from_settings()
+        nl_always.switch.connect("notify::active", _on_nl_always_toggled)
+        nl_mode.combo.connect("changed", _on_nl_mode_changed)
+        color_settings.connect("changed::night-light-schedule-mode", _sync_nl_mode_from_settings)
+    else:
+        nl_always.switch.set_sensitive(False)
+        nl_mode.combo.set_sensitive(False)
+
     nl_master.switch.connect("notify::active", _sync_nl_sensitivity)
-    nl_mode.combo.connect("changed", _sync_nl_sensitivity)
     _sync_nl_sensitivity()
     display_box.pack_start(nl_group, False, False, 0)
     display_box.nightlight_widget = nl_group  # type: ignore[attr-defined]

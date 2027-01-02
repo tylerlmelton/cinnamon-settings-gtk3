@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.1 (2027-01-02)
+- **Display (Night Light)**: Changed **Color Temperature** to a slider (1700K–6500K) and added an **Always On** toggle (`night-light-schedule-mode = 'always'`).
+- **Display (Scaling)**: Wired **User Interface Scale** and per-monitor **Scale** directly to Muffin's `org.cinnamon.Muffin.DisplayConfig` D-Bus API, bound **Enable Fractional Scaling Controls (Experimental)** to `org.cinnamon.muffin` → `experimental-features` (`x11-randr-fractional-scaling`), and replaced the legacy *Upscale Fractional Scaling* switch with **Fractional Scaling Mode** (`org.cinnamon.muffin.x11` → `fractional-scale-mode`).
+- **Display (Refresh Rate & Modes)**: Read and apply Resolution, Refresh Rate, Rotation, and Primary display persistently via Muffin `DisplayConfig` with refresh rates sorted highest-first so the displayed refresh rate always matches the active mode and never fights fractional scaling.
+
 ## v1.4.0 (2027-01-01)
 - **Appearance**: Added a **Frosted Glass** toggle row to enable/disable the **CinnaFrost** (`CinnaFrost@tylerlmelton`) extension directly from Appearance, along with a **Settings** button to launch its configuration dialog.
 - **Preferences → Startup Apps**: Added an **Edit** button on existing `~/.config/autostart/*.desktop` entries to modify their Name, Command, Comment, and Startup Delay while preserving existing keys and comments.

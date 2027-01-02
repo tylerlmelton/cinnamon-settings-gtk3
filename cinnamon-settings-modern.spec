@@ -1,5 +1,5 @@
 Name:           cinnamon-settings-modern
-Version:        1.4.0
+Version:        1.4.1
 Release:        1%{?dist}
 Summary:        Modern GTK3 System Settings for Cinnamon
 
@@ -148,6 +148,11 @@ fi
 %{_datadir}/applications/cinnamon-settings-flatpak.desktop
 
 %changelog
+* Sat Jan 02 2027 Tyler Melton <tylerlmelton@users.noreply.github.com> - 1.4.1-1
+- Display: Add Night Light Color Temperature slider and Always On toggle
+- Display: Fix Scaling and Fractional Scaling Controls via Muffin DisplayConfig and experimental-features
+- Display: Fix Refresh Rate consistency and persistence via Muffin DisplayConfig
+
 * Fri Jan 01 2027 Tyler Melton <tylerlmelton@users.noreply.github.com> - 1.4.0-1
 - Add Frosted Glass (CinnaFrost) toggle and settings launcher to Appearance page
 - Add Edit button and dialog for existing autostart entries in Startup Apps

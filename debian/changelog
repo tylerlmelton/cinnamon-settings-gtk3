@@ -1,3 +1,15 @@
+cinnamon-settings-modern (1.4.1-1) noble; urgency=medium
+
+  * Release v1.4.1:
+    - Display (Night Light): Color Temperature slider and Always On toggle.
+    - Display (Scaling): Muffin DisplayConfig per-monitor/UI scaling,
+      x11-randr-fractional-scaling experimental toggle, and Fractional
+      Scaling Mode selector.
+    - Display (Refresh Rate): Consistent highest-first refresh rates and
+      persistent mode/rotation/primary changes via Muffin DisplayConfig.
+
+ -- Tyler Melton <tylerlmelton@gmail.com>  Sat, 02 Jan 2027 08:50:00 -0600
+
 cinnamon-settings-modern (1.4.0-1) noble; urgency=medium
 
   * Release v1.4.0:
